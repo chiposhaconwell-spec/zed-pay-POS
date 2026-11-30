@@ -148,8 +148,82 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
   const [editExpiryDate, setEditExpiryDate] = useState('');
   const [editItemClsCd, setEditItemClsCd] = useState('');
   const [editTaxTyCd, setEditTaxTyCd] = useState('A');
+  const [editImg, setEditImg] = useState<string>('');
+  const [editImgError, setEditImgError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [addFormError, setAddFormError] = useState<string | null>(null);
+
+  const processProductImageFile = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      if (!file.type.startsWith('image/')) {
+        reject(new Error('Please select a valid image file (PNG, JPG, WebP).'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+      reader.onload = () => {
+        const rawResult = typeof reader.result === 'string' ? reader.result : '';
+        if (!rawResult) {
+          reject(new Error('Selected image file is empty.'));
+          return;
+        }
+        // Keep SVGs / already compact images under 240KB directly
+        if (rawResult.length <= 240000 && file.type === 'image/svg+xml') {
+          resolve(rawResult);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 640;
+          let width = img.width || maxDim;
+          let height = img.height || maxDim;
+          if (width > maxDim || height > maxDim) {
+            if (width >= height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, width);
+          canvas.height = Math.max(1, height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            if (rawResult.length <= 260000) resolve(rawResult);
+            else reject(new Error('Image is too large. Please choose a smaller image.'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const qualities = [0.8, 0.65, 0.5, 0.35];
+          for (const q of qualities) {
+            const compressed = canvas.toDataURL('image/jpeg', q);
+            if (compressed.length <= 250000) {
+              resolve(compressed);
+              return;
+            }
+          }
+          // Last attempt at half resolution
+          canvas.width = Math.max(1, Math.round(width / 2));
+          canvas.height = Math.max(1, Math.round(height / 2));
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const fallback = canvas.toDataURL('image/jpeg', 0.5);
+          if (fallback.length <= 260000) {
+            resolve(fallback);
+          } else {
+            reject(new Error('Image is too large even after compression. Please pick a smaller image.'));
+          }
+        };
+        img.onerror = () => {
+          if (rawResult.length <= 260000) resolve(rawResult);
+          else reject(new Error('Unable to process image. Please try JPG or PNG under 500KB.'));
+        };
+        img.src = rawResult;
+      };
+      reader.readAsDataURL(file);
+    });
+  };
 
   const triggerSaveFeedback = (msg: string) => {
     setSaveFeedback(msg);
@@ -222,6 +296,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
   const [receiveQty, setReceiveQty] = useState('1');
   const [receiveBatch, setReceiveBatch] = useState('');
   const [receiveExpiry, setReceiveExpiry] = useState('');
+  const [receiveImg, setReceiveImg] = useState('');
+  const [receiveError, setReceiveError] = useState<string | null>(null);
   const [receiveTargetBranch, setReceiveTargetBranch] = useState(activeStore || '');
 
   useEffect(() => {
@@ -578,7 +654,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
 
   const handleStartEdit = (prod: Product) => {
     if (isReadOnly) {
-      alert(`Access Denied: Logged in role [Sales Person] is not authorized to edit stock pricing.`);
+      triggerSaveFeedback(`Access Denied: Logged in role [Sales Person] is not authorized to edit stock pricing.`);
       return;
     }
     setEditingId(prod.id);
@@ -593,6 +669,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     setEditExpiryDate(prod.expiry_date || '');
     setEditItemClsCd(prod.item_cls_cd || '');
     setEditTaxTyCd(prod.tax_ty_cd || 'A');
+    setEditImg(prod.imageUrl || '');
+    setEditImgError(null);
   };
 
   const handleSaveEdit = (id: number) => {
@@ -605,14 +683,15 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     const nameToSave = (editName || targetProd?.name || `Product #${id}`).trim();
     const descToSave = (editDescription || '').trim();
     const skuToSave = (editSku || targetProd?.sku || `SKU-${id}`).trim();
+    const imgToSave = editImg.trim();
 
     const activeBizId = getActiveBusinessId();
     const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
     const targetBranch = getActiveStoreId(activeStore, activeBizId);
 
-    // 1. Update the default primary products table
-    const updateGlobalSql = `UPDATE products SET name = '${nameToSave.replace(/'/g, "''")}', description = '${descToSave.replace(/'/g, "''")}', sku = '${skuToSave.replace(/'/g, "''")}', category = '${catToSave.replace(/'/g, "''")}', price = ${editPrice}, cost = ${editCost}, stock = ${editStock}, batch_number = '${editBatchNumber.replace(/'/g, "''")}', expiry_date = '${editExpiryDate}', item_cls_cd = '${editItemClsCd.replace(/'/g, "''")}', tax_ty_cd = '${editTaxTyCd.replace(/'/g, "''")}' WHERE id = ${id}${bizMatch}`;
-    runSql(updateGlobalSql, `Inventory: Sync baseline pricing and category for Product ID #${id}`);
+    // 1. Update the default primary products table (preserving permanent store records and historical dates untouched)
+    const updateGlobalSql = `UPDATE products SET name = '${sqlEsc(nameToSave)}', description = '${sqlEsc(descToSave)}', sku = '${sqlEsc(skuToSave)}', category = '${sqlEsc(catToSave)}', price = ${editPrice}, cost = ${editCost}, stock = ${editStock}, imageUrl = '${sqlEsc(imgToSave)}', batch_number = '${sqlEsc(editBatchNumber)}', expiry_date = '${sqlEsc(editExpiryDate)}', item_cls_cd = '${sqlEsc(editItemClsCd)}', tax_ty_cd = '${sqlEsc(editTaxTyCd)}' WHERE id = ${id}${bizMatch}`;
+    runSql(updateGlobalSql, `Inventory: Sync baseline pricing, stock, image and category for Product ID #${id}`);
 
     // 2. Update or insert the store_products row for active branch store!
     const selectCheck = runSql(`SELECT * FROM store_products WHERE product_id = ${id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, 'Override Guard');
@@ -811,9 +890,18 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     e.preventDefault();
     if (!receiveProduct) return;
     
-    const parsedAdd = parseInt(receiveQty);
-    if (isNaN(parsedAdd) || parsedAdd <= 0) {
-      alert('Please enter a valid positive integer count.');
+    const parsedAdd = parseInt(receiveQty, 10);
+    if (isNaN(parsedAdd) || parsedAdd < 0) {
+      setReceiveError('Please enter a valid stock quantity (0 or greater).');
+      return;
+    }
+
+    const nextImg = receiveImg.trim();
+    const prevImg = (receiveProduct.imageUrl || '').trim();
+    const imageChanged = nextImg !== prevImg;
+
+    if (parsedAdd === 0 && !imageChanged && receiveBatch === (receiveProduct.batch_number || '') && receiveExpiry === (receiveProduct.expiry_date || '')) {
+      setReceiveError('Enter units to receive (> 0) or update the batch, expiry date, or product picture.');
       return;
     }
     
@@ -821,51 +909,63 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
     const targetBranch = receiveTargetBranch || activeStore || getActiveStoreId(undefined, activeBizId);
     
-    // Update products table with quantity, batch, and expiry
+    // Update products table with quantity, batch, expiry, and imageUrl without altering permanent store dates/timestamps
     const updatePrimary = `
       UPDATE products 
       SET stock = stock + ${parsedAdd},
-          batch_number = '${receiveBatch.replace(/'/g, "''")}',
-          expiry_date = '${receiveExpiry}'
+          batch_number = '${sqlEsc(receiveBatch)}',
+          expiry_date = '${sqlEsc(receiveExpiry)}',
+          imageUrl = '${sqlEsc(nextImg)}'
       WHERE id = ${receiveProduct.id}${bizMatch}
     `;
-    runSql(updatePrimary, `Inventory Receive: Increase stock, set batch '${receiveBatch}', expiry '${receiveExpiry}' for Product ID #${receiveProduct.id}`);
+    runSql(updatePrimary, `Inventory Receive: Update stock (+${parsedAdd}), batch '${receiveBatch}', expiry '${receiveExpiry}', and image for Product ID #${receiveProduct.id}`);
     
-    // Update store override for the selected targetBranch
-    const selectCheck = runSql(`SELECT * FROM store_products WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, 'Override Guard');
-    if (selectCheck.success && Array.isArray(selectCheck.data) && selectCheck.data.length > 0) {
+    if (parsedAdd > 0) {
+      // Update store override for the selected targetBranch
+      const selectCheck = runSql(`SELECT * FROM store_products WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, 'Override Guard');
+      if (selectCheck.success && Array.isArray(selectCheck.data) && selectCheck.data.length > 0) {
+        runSql(`
+          UPDATE store_products 
+          SET stock = stock + ${parsedAdd} 
+          WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}
+        `, `Inventory Receive: Increase override stock for branch ${targetBranch}`);
+      } else {
+        runSql(`
+          INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
+          VALUES ('sp_${receiveProduct.id}_${sqlEsc(targetBranch)}', ${receiveProduct.id}, '${sqlEsc(targetBranch)}', ${parsedAdd}, ${receiveProduct.price}, '${sqlEsc(activeBizId)}')
+        `, `Inventory Receive: Seed override stock for branch ${targetBranch}`);
+      }
+      
+      // Record a new log for inventory increase inside transactions database (never mutating historical dates)
+      const refId = `stock_receive_${receiveProduct.id}_${Date.now()}`;
+      const nowStr = new Date().toISOString();
+      const valueImpact = parsedAdd * receiveProduct.cost;
       runSql(`
-        UPDATE store_products 
-        SET stock = stock + ${parsedAdd} 
-        WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}
-      `, `Inventory Receive: Increase override stock for branch ${targetBranch}`);
+        INSERT INTO transactions (id, idempotency_key, pos_terminal_id, channel, provider_reference, amount, fee_amount, status, narration, created_at, updated_at, performed_by, business_id, store_id)
+        VALUES ('${refId}', 'idem_${refId}', '${targetBranch.toUpperCase()}', 'RECEIVE', 'BATCH-ADD', ${valueImpact}, 0.00, 'SUCCESS', 'Received +${parsedAdd} units of ${sqlEsc(receiveProduct.name)} into branch ${targetBranch.toUpperCase()} [Batch: ${sqlEsc(receiveBatch) || 'N/A'}]', '${nowStr}', '${nowStr}', '${userRole}', '${sqlEsc(activeBizId)}', '${sqlEsc(targetBranch)}')
+      `, `Log quick stock receive transaction`);
+
+      logEmployeeAudit('STOCK', 'Received Stock Batch', `Received +${parsedAdd} units of ${receiveProduct.name} into branch ${targetBranch.toUpperCase()} [Batch: ${receiveBatch || 'N/A'}]${imageChanged ? ' (Image updated)' : ''}`, valueImpact, targetBranch);
     } else {
-      runSql(`
-        INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
-        VALUES ('sp_${receiveProduct.id}_${sqlEsc(targetBranch)}', ${receiveProduct.id}, '${sqlEsc(targetBranch)}', ${parsedAdd}, ${receiveProduct.price}, '${sqlEsc(activeBizId)}')
-      `, `Inventory Receive: Seed override stock for branch ${targetBranch}`);
+      logEmployeeAudit('STOCK', 'Updated Product Batch/Image', `Updated details/image for ${receiveProduct.name} in branch ${targetBranch.toUpperCase()}`, 0, targetBranch);
     }
     
-    // Record a log for inventory increase inside transactions database
-    const refId = `stock_receive_${receiveProduct.id}_${Date.now()}`;
-    const nowStr = new Date().toISOString();
-    const valueImpact = parsedAdd * receiveProduct.cost;
-    runSql(`
-      INSERT INTO transactions (id, idempotency_key, pos_terminal_id, channel, provider_reference, amount, fee_amount, status, narration, created_at, updated_at, performed_by, business_id, store_id)
-      VALUES ('${refId}', 'idem_${refId}', '${targetBranch.toUpperCase()}', 'RECEIVE', 'BATCH-ADD', ${valueImpact}, 0.00, 'SUCCESS', 'Received +${parsedAdd} units of ${receiveProduct.name.replace(/'/g, "''")} into branch ${targetBranch.toUpperCase()} [Batch: ${receiveBatch || 'N/A'}]', '${nowStr}', '${nowStr}', '${userRole}', '${sqlEsc(activeBizId)}', '${sqlEsc(targetBranch)}')
-    `, `Log quick stock receive transaction`);
-
-    logEmployeeAudit('STOCK', 'Received Stock Batch', `Received +${parsedAdd} units of ${receiveProduct.name} into branch ${targetBranch.toUpperCase()} [Batch: ${receiveBatch || 'N/A'}]`, valueImpact, targetBranch);
-    
+    const savedProdName = receiveProduct.name;
     setShowReceiveModal(false);
     setReceiveProduct(null);
     setReceiveQty('10');
     setReceiveBatch('');
     setReceiveExpiry('');
+    setReceiveImg('');
+    setReceiveError(null);
     loadRawData();
     persistTablesToStorage();
     window.dispatchEvent(new Event('pos_data_updated'));
-    triggerSaveFeedback(`✓ Received +${parsedAdd} units of "${receiveProduct.name}" into branch [${targetBranch.toUpperCase()}]!`);
+    triggerSaveFeedback(
+      parsedAdd > 0
+        ? `✓ Received +${parsedAdd} units of "${savedProdName}" into branch [${targetBranch.toUpperCase()}]${imageChanged ? ' & updated image' : ''}!`
+        : `✓ Updated "${savedProdName}"${imageChanged ? ' product image' : ''} & batch details!`
+    );
   };
 
   // EXECUTE STOCK ROUTING TRANSFER BETWEEN STORE SHIFT HOOKS
@@ -1238,12 +1338,23 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
         if (variance > 0) surplusCount++;
         else shortageCount++;
 
-        // Correct virtual inventory stock in SQL store_products override
-        runSql(`
-          UPDATE store_products 
-          SET stock = ${physicalCount}
-          WHERE product_id = ${prod.id} AND store_id = '${sqlEsc(targetStoreId)}'${bizMatch}
-        `, `Reconciliation: Adjusting stock level on active store`);
+        // Correct virtual inventory stock in SQL store_products override without altering historical store records/dates
+        const existingSp = runSql(
+          `SELECT * FROM store_products WHERE product_id = ${prod.id} AND store_id = '${sqlEsc(targetStoreId)}'${bizMatch}`,
+          'Reconciliation Override Guard'
+        );
+        if (existingSp.success && Array.isArray(existingSp.data) && existingSp.data.length > 0) {
+          runSql(`
+            UPDATE store_products 
+            SET stock = ${physicalCount}
+            WHERE product_id = ${prod.id} AND store_id = '${sqlEsc(targetStoreId)}'${bizMatch}
+          `, `Reconciliation: Adjusting stock level on active store`);
+        } else {
+          runSql(`
+            INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
+            VALUES ('sp_${prod.id}_${sqlEsc(targetStoreId)}', ${prod.id}, '${sqlEsc(targetStoreId)}', ${physicalCount}, ${prod.price}, '${sqlEsc(activeBizId)}')
+          `, `Reconciliation: Creating branch stock level for active store`);
+        }
 
         // Insert double-entry journal entry to track capital variance of inventory shrinkage/surplus!
         const valueImpact = Math.abs(variance * prod.cost);
@@ -1617,7 +1728,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       )}
 
       {/* Primary Grid Workspace */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-4 flex flex-col gap-4 w-full min-w-0">
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden touch-auto p-2.5 sm:p-4 flex flex-col gap-4 w-full min-w-0">
 
         {saveFeedback && (
           <div className="p-3 bg-emerald-600 text-white rounded-xl text-xs font-extrabold flex items-center justify-between shadow-md animate-fadeIn">
@@ -1703,13 +1814,16 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                       <tr key={prod.id} className={`${outOfStock ? 'bg-red-50/15' : lowStock ? 'bg-amber-50/15' : ''}`}>
                         <td className="px-3 sm:px-4 py-2.5">
                           <div className="flex items-start gap-2.5 sm:gap-3">
-                            {prod.imageUrl && prod.imageUrl.trim() ? (
-                              <img src={prod.imageUrl} alt={prod.name} className="w-9 h-9 rounded-lg object-cover border mt-0.5 shrink-0" referrerPolicy="no-referrer" />
-                            ) : (
-                              <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 mt-0.5 shrink-0">
-                                <Package size={15} />
-                              </div>
-                            )}
+                            {(() => {
+                              const displayImg = isEditing ? editImg : prod.imageUrl;
+                              return displayImg && displayImg.trim() ? (
+                                <img src={displayImg} alt={prod.name} className="w-9 h-9 rounded-lg object-cover border mt-0.5 shrink-0" referrerPolicy="no-referrer" />
+                              ) : (
+                                <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 mt-0.5 shrink-0">
+                                  <Package size={15} />
+                                </div>
+                              );
+                            })()}
                             <div className="flex-1 min-w-0 text-left">
                               <p className="font-extrabold text-slate-800 text-xs">{prod.name}</p>
                               <p className="text-[10px] font-mono font-semibold text-slate-400">SKU: {prod.sku}</p>
@@ -1835,6 +1949,61 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                                       ))}
                                     </select>
                                   </div>
+                                  <div className="flex flex-col gap-1 col-span-2 bg-white p-2 rounded border border-indigo-100 mt-0.5">
+                                    <span className="text-[8px] text-indigo-800 font-extrabold uppercase">Product Picture (Upload or Paste URL)</span>
+                                    {editImgError && (
+                                      <span className="text-[9px] font-bold text-rose-600">{editImgError}</span>
+                                    )}
+                                    <div className="flex items-center gap-2">
+                                      {editImg ? (
+                                        <div className="relative w-10 h-10 bg-slate-50 border border-slate-200 rounded overflow-hidden shrink-0">
+                                          <img src={editImg} alt="Edit preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setEditImg('');
+                                              setEditImgError(null);
+                                            }}
+                                            className="absolute inset-x-0 bottom-0 bg-red-600/90 text-white text-[7px] font-black uppercase py-0.5 cursor-pointer"
+                                          >
+                                            Remove
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div className="w-10 h-10 bg-slate-100 border border-dashed border-slate-300 rounded flex items-center justify-center text-[8px] text-slate-400 font-bold shrink-0">
+                                          No Pic
+                                        </div>
+                                      )}
+                                      <div className="flex-1 flex flex-col gap-1 min-w-0">
+                                        <input
+                                          type="file"
+                                          accept="image/*"
+                                          onChange={async (e) => {
+                                            const file = e.target.files?.[0];
+                                            if (!file) return;
+                                            setEditImgError(null);
+                                            try {
+                                              const dataUrl = await processProductImageFile(file);
+                                              setEditImg(dataUrl);
+                                            } catch (err: any) {
+                                              setEditImgError(err?.message || 'Could not process selected image.');
+                                            }
+                                          }}
+                                          className="text-[9.5px] text-slate-500 file:mr-1.5 file:py-0.5 file:px-2 file:rounded file:border-0 file:text-[9.5px] file:font-black file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer"
+                                        />
+                                        <input
+                                          type="url"
+                                          value={editImg.startsWith('data:') ? '' : editImg}
+                                          onChange={(e) => {
+                                            setEditImgError(null);
+                                            setEditImg(e.target.value);
+                                          }}
+                                          placeholder="Or paste image URL (https://...)"
+                                          className="w-full px-1.5 py-0.5 text-[9.5px] bg-slate-50 border border-slate-200 rounded font-mono text-slate-800"
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
                                   <div className="col-span-2 flex items-center gap-2 pt-1.5 border-t border-slate-200 mt-1">
                                     <button
                                       type="button"
@@ -1901,6 +2070,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                                       setReceiveQty('10');
                                       setReceiveBatch(prod.batch_number || '');
                                       setReceiveExpiry(prod.expiry_date || '');
+                                      setReceiveImg(prod.imageUrl || '');
+                                      setReceiveError(null);
                                       setShowReceiveModal(true);
                                     }}
                                     className="px-2 py-0.5 bg-indigo-600 text-white rounded text-[9.5px] font-black cursor-pointer"
@@ -2081,6 +2252,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                                   setReceiveQty('10');
                                   setReceiveBatch(prod.batch_number || '');
                                   setReceiveExpiry(prod.expiry_date || '');
+                                  setReceiveImg(prod.imageUrl || '');
+                                  setReceiveError(null);
                                   setShowReceiveModal(true);
                                 }}
                                 className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 hover:text-indigo-800 rounded-md border border-indigo-100 cursor-pointer text-[10px] font-black transition-all"
@@ -2320,10 +2493,10 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
               </div>
             </div>
 
-            {/* Table counting items */}
-            <div className="overflow-x-auto touch-pan-x border border-slate-150 rounded-lg w-full">
+            {/* Table counting items — vertically & horizontally scrollable with pinned header */}
+            <div className="overflow-y-auto overflow-x-auto max-h-[58vh] min-h-[220px] touch-auto border border-slate-200 rounded-lg w-full">
               <table className="w-full min-w-[520px] text-left font-sans text-xs border-collapse">
-                <thead>
+                <thead className="sticky top-0 z-10">
                   <tr className="bg-slate-900 text-slate-200 border-b border-slate-850 font-semibold uppercase text-[9.5px] select-none">
                     <th className="px-4 py-3">Product Name & SKU</th>
                     <th className="px-4 py-3 text-center">Calculated (Recorded) Stock</th>
@@ -3356,20 +3529,16 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) => {
+                          onChange={async (e) => {
                             const file = e.target.files?.[0];
                             if (!file) return;
-                            if (file.size > 500 * 1024) {
-                              setAddFormError("Please upload a picture smaller than 500KB.");
-                              return;
+                            setAddFormError(null);
+                            try {
+                              const dataUrl = await processProductImageFile(file);
+                              setNewImg(dataUrl);
+                            } catch (err: any) {
+                              setAddFormError(err?.message || 'Could not process selected image.');
                             }
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              if (typeof reader.result === 'string') {
-                                setNewImg(reader.result);
-                              }
-                            };
-                            reader.readAsDataURL(file);
                           }}
                           className="text-[10px] text-slate-500 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-[10px] file:font-black file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer"
                         />
@@ -3422,12 +3591,14 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
               className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md max-h-[90dvh] overflow-hidden flex flex-col"
             >
               <div className="p-4 bg-indigo-900 text-white font-bold text-xs tracking-wider flex justify-between items-center shrink-0 uppercase text-left">
-                <span>RECEIVE PHYSICAL STOCK: {receiveProduct.name}</span>
+                <span>RECEIVE / UPDATE STOCK: {receiveProduct.name}</span>
                 <button 
                   type="button"
                   onClick={() => {
                     setShowReceiveModal(false);
                     setReceiveProduct(null);
+                    setReceiveImg('');
+                    setReceiveError(null);
                   }} 
                   className="hover:text-amber-400 font-extrabold cursor-pointer"
                 >
@@ -3437,9 +3608,15 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
 
               <form onSubmit={handleReceiveStockSubmit} className="p-5 overflow-y-auto flex flex-col gap-4 text-left">
                 
+                {receiveError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-[11px] font-bold text-rose-700">
+                    {receiveError}
+                  </div>
+                )}
+
                 <div className="flex items-center gap-3 bg-slate-50 p-3 rounded-lg border border-slate-100">
-                  {receiveProduct.imageUrl && receiveProduct.imageUrl.trim() ? (
-                    <img src={receiveProduct.imageUrl} alt={receiveProduct.name} className="w-12 h-12 rounded-lg object-cover border shrink-0" referrerPolicy="no-referrer" />
+                  {receiveImg && receiveImg.trim() ? (
+                    <img src={receiveImg} alt={receiveProduct.name} className="w-12 h-12 rounded-lg object-cover border shrink-0" referrerPolicy="no-referrer" />
                   ) : (
                     <div className="w-12 h-12 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-slate-400 shrink-0">
                       <Package size={18} />
@@ -3460,9 +3637,12 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                     <input
                       type="number"
                       required
-                      min="1"
+                      min="0"
                       value={receiveQty}
-                      onChange={(e) => setReceiveQty(e.target.value)}
+                      onChange={(e) => {
+                        setReceiveError(null);
+                        setReceiveQty(e.target.value);
+                      }}
                       placeholder="10"
                       className="px-3 py-2 text-xs font-extrabold bg-white border border-slate-200 rounded-md text-slate-800 font-mono"
                     />
@@ -3482,8 +3662,61 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                     </select>
                   </div>
                   <p className="col-span-1 sm:col-span-2 text-[9px] text-slate-400 font-medium">
-                    This will increase the stock count strictly for the selected branch associated with this stock change.
+                    Adds units to the selected branch without altering permanent store dates (enter 0 to update image, batch, or expiry only).
                   </p>
+                </div>
+
+                <div className="flex flex-col gap-1.5 border border-slate-200 rounded-xl p-3 bg-slate-50">
+                  <label className="text-[10px] text-indigo-900 font-extrabold uppercase tracking-wide flex items-center gap-1.5">
+                    Update Product Picture (Optional — Upload Image or Paste URL)
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {receiveImg ? (
+                      <div className="relative w-12 h-12 bg-white border border-slate-300 rounded-lg overflow-hidden flex items-center justify-center shrink-0 shadow-sm">
+                        <img src={receiveImg} alt="Stock image preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                        <button
+                          type="button"
+                          onClick={() => setReceiveImg('')}
+                          className="absolute inset-x-0 bottom-0 bg-red-600/90 text-white py-0.5 text-center cursor-pointer text-[8px] font-black uppercase border-0"
+                          title="Clear Image"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="w-12 h-12 bg-slate-200/80 border border-dashed border-slate-300 rounded-lg flex flex-col items-center justify-center text-slate-400 text-[8px] font-bold shrink-0">
+                        <span>No Photo</span>
+                      </div>
+                    )}
+                    <div className="flex-1 flex flex-col gap-1 min-w-0">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          setReceiveError(null);
+                          try {
+                            const dataUrl = await processProductImageFile(file);
+                            setReceiveImg(dataUrl);
+                          } catch (err: any) {
+                            setReceiveError(err?.message || 'Could not process selected image.');
+                          }
+                        }}
+                        className="text-[10px] text-slate-500 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-[10px] file:font-black file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer"
+                      />
+                      <input
+                        type="url"
+                        value={receiveImg.startsWith('data:') ? '' : receiveImg}
+                        onChange={(e) => {
+                          setReceiveError(null);
+                          setReceiveImg(e.target.value);
+                        }}
+                        placeholder="Or paste image URL (https://...)"
+                        className="w-full px-2.5 py-1 text-[10px] bg-white border border-slate-300 text-slate-800 rounded font-mono"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 bg-indigo-50/40 p-3 rounded-lg border border-indigo-100/50">
@@ -3539,6 +3772,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                     onClick={() => {
                       setShowReceiveModal(false);
                       setReceiveProduct(null);
+                      setReceiveImg('');
+                      setReceiveError(null);
                     }}
                     className="px-4 py-2 bg-slate-100 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-200 cursor-pointer"
                   >
@@ -3548,7 +3783,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                     type="submit"
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer tracking-wider"
                   >
-                    RECEIVE STOCK UNITS
+                    {parseInt(receiveQty, 10) === 0 ? 'UPDATE STOCK DETAILS' : 'RECEIVE STOCK UNITS'}
                   </button>
                 </div>
 

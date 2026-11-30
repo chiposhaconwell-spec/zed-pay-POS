@@ -1203,6 +1203,8 @@ export function rehydrateAlasqlFromRecords(
     (storeRows.find((s: any) => s?.id)?.id ? String(storeRows.find((s: any) => s?.id).id) : '') ||
     getActiveStoreId(undefined, inferredBizId);
 
+  ensureLaybysDiscountColumns();
+
   for (const [table, rows] of Object.entries(tablesData)) {
     if (!Array.isArray(rows)) continue;
     try {
@@ -1553,6 +1555,23 @@ export function ensurePayrollEntriesTable() {
   );
 }
 
+export function ensureLaybysDiscountColumns() {
+  const laybysTbl = alasql?.tables?.laybys as any;
+  if (!laybysTbl || !Array.isArray(laybysTbl.columns)) return;
+  const existingCols = new Set(laybysTbl.columns.map((c: any) => c.columnid));
+  const extraCols = [
+    { columnid: 'subtotal_amount', dbtypeid: 'NUMERIC' },
+    { columnid: 'discount_amount', dbtypeid: 'NUMERIC' },
+    { columnid: 'discount_type', dbtypeid: 'STRING' },
+    { columnid: 'discount_value', dbtypeid: 'NUMERIC' },
+  ];
+  for (const col of extraCols) {
+    if (!existingCols.has(col.columnid)) {
+      laybysTbl.columns.push(col);
+    }
+  }
+}
+
 export function ensureWorkspaceTables() {
   if (alasql?.tables && !alasql.tables.business_tasks) {
     runSql(
@@ -1627,6 +1646,7 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
     dedupeAndCleanBusinessesTable();
     ensurePayrollEntriesTable();
     ensureWorkspaceTables();
+    ensureLaybysDiscountColumns();
     return;
   }
   if (isDbInitializing) return;
@@ -1913,6 +1933,10 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
       customer_name STRING,
       customer_phone STRING,
       customer_email STRING,
+      subtotal_amount NUMERIC,
+      discount_amount NUMERIC,
+      discount_type STRING,
+      discount_value NUMERIC,
       total_amount NUMERIC,
       deposit_amount NUMERIC,
       amount_paid NUMERIC,

@@ -43,6 +43,10 @@ interface Layby {
   customer_name: string;
   customer_phone: string;
   customer_email: string;
+  subtotal_amount?: number;
+  discount_amount?: number;
+  discount_type?: 'percent' | 'fixed' | string;
+  discount_value?: number;
   total_amount: number;
   deposit_amount: number;
   amount_paid: number;
@@ -78,12 +82,22 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
   const [clientEmail, setClientEmail] = useState('');
   const [selectedItems, setSelectedItems] = useState<any[]>([]); // list of products
   const [customDeposit, setCustomDeposit] = useState<string>('');
+  const [createDiscountType, setCreateDiscountType] = useState<'percent' | 'fixed'>('percent');
+  const [createDiscountValue, setCreateDiscountValue] = useState<string>('');
+  const [createFormError, setCreateFormError] = useState<string | null>(null);
   const [allProducts, setAllProducts] = useState<any[]>([]);
   const [itemSearchQuery, setItemSearchQuery] = useState('');
   
+  // Active layby discount editing state
+  const [showEditDiscount, setShowEditDiscount] = useState(false);
+  const [editDiscountType, setEditDiscountType] = useState<'percent' | 'fixed'>('percent');
+  const [editDiscountValue, setEditDiscountValue] = useState<string>('');
+  const [editDiscountError, setEditDiscountError] = useState<string | null>(null);
+
   // Add payment states
   const [initialPayMethod, setInitialPayMethod] = useState('Cash');
   const [paymentAmount, setPaymentAmount] = useState('');
+  const [paymentError, setPaymentError] = useState<string | null>(null);
   const [payMethod, setPayMethod] = useState('Cash');
   const [customPaymentMethods, setCustomPaymentMethods] = useState<CustomPaymentMethod[]>(() => getCustomPaymentMethods(false));
   const [cashierName, setCashierName] = useState(
@@ -128,6 +142,44 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     };
   };
 
+  const getLaybyPricingSummary = (layby: Layby) => {
+    const discountAmount = Math.max(0, Number(layby.discount_amount || 0));
+    const parsed = parseItems(layby.items_json);
+    const itemsSum = Array.isArray(parsed)
+      ? parsed.reduce((sum: number, it: any) => sum + (Number(it.unitPrice ?? it.price ?? 0) * Number(it.quantity ?? 1)), 0)
+      : 0;
+    const rawTotal = Number(layby.total_amount || 0);
+    const subtotalAmount =
+      Number(layby.subtotal_amount || 0) > 0
+        ? Number(layby.subtotal_amount)
+        : itemsSum > 0
+          ? itemsSum
+          : rawTotal + discountAmount;
+    const discountType: 'percent' | 'fixed' = layby.discount_type === 'percent' ? 'percent' : 'fixed';
+    const discountValue = Number(layby.discount_value ?? discountAmount ?? 0);
+    return {
+      subtotalAmount,
+      discountAmount,
+      discountType,
+      discountValue,
+      totalAmount: rawTotal,
+    };
+  };
+
+  useEffect(() => {
+    if (!selectedLayby) {
+      setShowEditDiscount(false);
+      setEditDiscountError(null);
+      setPaymentError(null);
+      return;
+    }
+    const summary = getLaybyPricingSummary(selectedLayby);
+    setEditDiscountType(summary.discountType);
+    setEditDiscountValue(summary.discountValue > 0 ? String(summary.discountValue) : '');
+    setEditDiscountError(null);
+    setPaymentError(null);
+  }, [selectedLayby?.id]);
+
   const compileInstallmentReceipt = (layby: Layby, allInsts: Installment[], targetInst: Installment) => {
     // Sort all installments chronologically to trace progressive balance
     const sortedInsts = [...allInsts].sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
@@ -140,6 +192,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       cumulativePaid += sortedInsts[i].amount;
     }
     
+    const pricing = getLaybyPricingSummary(layby);
     const balanceAfter = layby.total_amount - cumulativePaid;
     const balanceBefore = balanceAfter + targetInst.amount;
     
@@ -152,6 +205,8 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       amountPaidThisTime: targetInst.amount,
       previousBalance: balanceBefore,
       newBalance: balanceAfter,
+      subtotalAmount: pricing.subtotalAmount,
+      discountAmount: pricing.discountAmount,
       totalContractAmount: layby.total_amount,
       totalAmountPaidSoFar: cumulativePaid,
       paymentMethod: targetInst.payment_method,
@@ -216,6 +271,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       const branchInfo = getBranchReceiptInfo(receiptData.storeId);
       // Dynamically expand physical ticket size
       let ticketHeight = 165;
+      if (Number(receiptData.discountAmount || 0) > 0) ticketHeight += 10;
       if (logoToUse) ticketHeight += 20;
       if (branchInfo.name) ticketHeight += 5;
       if (branchInfo.location) ticketHeight += 5;
@@ -329,6 +385,16 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       headingOffset += 5;
 
       // Outstanding details
+      if (Number(receiptData.discountAmount || 0) > 0) {
+        doc.text('Items Subtotal:', 46, headingOffset, { align: 'right' });
+        doc.text(`${settings.currency}${Number(receiptData.subtotalAmount || receiptData.totalContractAmount).toFixed(2)}`, 76, headingOffset, { align: 'right' });
+        headingOffset += 4;
+
+        doc.text('Layby Discount:', 46, headingOffset, { align: 'right' });
+        doc.text(`-${settings.currency}${Number(receiptData.discountAmount || 0).toFixed(2)}`, 76, headingOffset, { align: 'right' });
+        headingOffset += 4;
+      }
+
       doc.text('Total Contract Value:', 46, headingOffset, { align: 'right' });
       doc.text(`${settings.currency}${receiptData.totalContractAmount.toFixed(2)}`, 76, headingOffset, { align: 'right' });
       headingOffset += 4;
@@ -459,8 +525,24 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     l.id.toLowerCase().includes(searchText.toLowerCase())
   );
 
-  const calculateGrandTotal = () => {
+  const calculateItemsSubtotal = () => {
     return selectedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+  };
+
+  const calculateCreateDiscountAmount = (itemsSubtotal: number) => {
+    const parsed = parseFloat(createDiscountValue);
+    if (isNaN(parsed) || parsed <= 0 || itemsSubtotal <= 0) return 0;
+    if (createDiscountType === 'percent') {
+      const clampedPct = Math.min(100, Math.max(0, parsed));
+      return Number(((itemsSubtotal * clampedPct) / 100).toFixed(2));
+    }
+    return Number(Math.min(itemsSubtotal, Math.max(0, parsed)).toFixed(2));
+  };
+
+  const calculateGrandTotal = () => {
+    const subtotal = calculateItemsSubtotal();
+    const disc = calculateCreateDiscountAmount(subtotal);
+    return Math.max(0, Number((subtotal - disc).toFixed(2)));
   };
 
   const filteredProductsToSelect = allProducts.filter(p => {
@@ -474,6 +556,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
   });
 
   const handleSelectItem = (p: any) => {
+    setCreateFormError(null);
     const existsIdx = selectedItems.findIndex(x => x.id === p.id);
     if (existsIdx > -1) {
       const updated = [...selectedItems];
@@ -481,7 +564,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
         updated[existsIdx].quantity += 1;
         setSelectedItems(updated);
       } else {
-        alert(`Cannot exceed available warehouse inventory stock (${p.stock} units)!`);
+        setCreateFormError(`Cannot exceed available warehouse inventory stock (${p.stock} units) for ${p.name}.`);
       }
     } else {
       setSelectedItems([...selectedItems, { ...p, quantity: 1 }]);
@@ -489,12 +572,13 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
   };
 
   const handleUpdateItemQuantity = (pId: number, delta: number) => {
+    setCreateFormError(null);
     setSelectedItems(prev => {
       return prev.map(item => {
         if (item.id === pId) {
           const newQty = item.quantity + delta;
           if (newQty > item.stock) {
-            alert(`Cannot exceed available warehouse inventory stock (${item.stock} units)!`);
+            setCreateFormError(`Cannot exceed available warehouse inventory stock (${item.stock} units) for ${item.name}.`);
             return item;
           }
           return newQty > 0 ? { ...item, quantity: newQty } : null;
@@ -508,18 +592,125 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     setSelectedItems(selectedItems.filter(x => x.id !== pId));
   };
 
+  const recordLaybyCompletionOrder = (
+    laybyRecord: Layby,
+    finalSubtotal: number,
+    finalDiscount: number,
+    finalTotal: number,
+    completedDateIso: string,
+    activeBizId: string,
+    storeId: string,
+    cashier: string
+  ) => {
+    const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
+    const orderId = laybyRecord.id;
+    const checkOrder = runSql(`SELECT id FROM orders WHERE id = '${sqlEsc(orderId)}'${bizMatch}`);
+    if (!checkOrder.success || !checkOrder.data || checkOrder.data.length === 0) {
+      runSql(`
+        INSERT INTO orders (id, customerId, orderDate, subtotal, tax, discount, total, paymentMethod, status, store_id, performed_by, business_id)
+        VALUES (
+          '${sqlEsc(orderId)}',
+          ${laybyRecord.customer_id || 'NULL'},
+          '${completedDateIso}',
+          ${finalSubtotal.toFixed(2)},
+          0.00,
+          ${finalDiscount.toFixed(2)},
+          ${finalTotal.toFixed(2)},
+          'Layby (Paid in Full)',
+          'Completed',
+          '${sqlEsc(storeId)}',
+          '${sqlEsc(cashier)}',
+          '${sqlEsc(activeBizId)}'
+        )
+      `, `Layby Completion: Log finished sale ${orderId} into orders ledger`);
+
+      if (laybyRecord.items_json) {
+        try {
+          const items = JSON.parse(laybyRecord.items_json);
+          items.forEach((it: any, idx: number) => {
+            runSql(`
+              INSERT INTO order_items (id, orderId, productId, quantity, unitPrice, business_id, store_id)
+              VALUES (
+                '${sqlEsc(orderId)}_item_${idx + 1}',
+                '${sqlEsc(orderId)}',
+                ${it.id || 0},
+                ${it.quantity || 1},
+                ${it.unitPrice || it.price || 0},
+                '${sqlEsc(activeBizId)}',
+                '${sqlEsc(storeId)}'
+              )
+            `);
+          });
+        } catch (e) {}
+      }
+    } else {
+      runSql(`
+        UPDATE orders
+        SET status = 'Completed', paymentMethod = 'Layby (Paid in Full)', subtotal = ${finalSubtotal.toFixed(2)}, discount = ${finalDiscount.toFixed(2)}, total = ${finalTotal.toFixed(2)}
+        WHERE id = '${sqlEsc(orderId)}'${bizMatch}
+      `);
+    }
+
+    let parsedLaybyItems: any[] = [];
+    try {
+      parsedLaybyItems = laybyRecord.items_json ? JSON.parse(laybyRecord.items_json) : [];
+    } catch {}
+    syncSaleToFirestoreOfflineSafe({
+      businessId: activeBizId,
+      storeId,
+      customerName: laybyRecord.customer_name || 'Walk-In Customer',
+      order: {
+        id: String(orderId),
+        customerId: laybyRecord.customer_id ? Number(laybyRecord.customer_id) : null,
+        orderDate: completedDateIso,
+        subtotal: finalSubtotal,
+        tax: 0,
+        discount: finalDiscount,
+        total: finalTotal,
+        paymentMethod: 'Layby (Paid in Full)',
+        status: 'Completed',
+        performed_by: cashier,
+      },
+      items: (Array.isArray(parsedLaybyItems) ? parsedLaybyItems : []).map((it: any, idx: number) => ({
+        id: `${orderId}_item_${idx + 1}`,
+        productId: Number(it.id || it.productId || 0),
+        productName: it.name || '',
+        quantity: Number(it.quantity || 1),
+        unitPrice: Number(it.unitPrice || it.price || 0),
+      })),
+    });
+  };
+
   const handleCreateLayby = (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateFormError(null);
     if (!clientName || !clientPhone || selectedItems.length === 0) {
-      alert('Please enter customer details and select products!');
+      setCreateFormError('Please enter customer details and select at least one product.');
       return;
     }
 
-    const total = calculateGrandTotal();
-    const depositNum = parseFloat(customDeposit) || Math.round(total * 0.2); // Default 20% down payment
+    const subtotal = calculateItemsSubtotal();
+    const discountAmt = calculateCreateDiscountAmount(subtotal);
+    const total = Math.max(0, Number((subtotal - discountAmt).toFixed(2)));
+    const rawDiscountVal = Math.max(0, parseFloat(createDiscountValue) || 0);
+
+    if (total <= 0) {
+      setCreateFormError('Net contract total after discount must be greater than zero.');
+      return;
+    }
+
+    const parsedCustomDeposit = parseFloat(customDeposit);
+    const depositNum = customDeposit.trim() !== '' && !isNaN(parsedCustomDeposit)
+      ? parsedCustomDeposit
+      : Math.max(0.01, Math.round(total * 0.2 * 100) / 100);
     
+    if (depositNum <= 0) {
+      setCreateFormError('Security downpayment must be greater than zero.');
+      return;
+    }
+
     if (depositNum >= total) {
-      alert('Downpayment cannot exceed or equal total amount! If full payment, use Sale Screen instead.');
+      setCreateFormError('Downpayment cannot exceed or equal the net contract total! Use the Sale Screen for full upfront payment.');
       return;
     }
 
@@ -542,21 +733,25 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
 
     const activeBizId = getActiveBusinessId();
     const targetBranch = getActiveStoreId(activeStore, activeBizId);
-    // Insert layby record with business_id and branch store_id
+    // Insert layby record with discount metadata, business_id and branch store_id
     const insertLaybySql = `
-      INSERT INTO laybys (id, customer_id, customer_name, customer_phone, customer_email, total_amount, deposit_amount, amount_paid, balance_due, status, items_json, store_id, created_at, business_id)
+      INSERT INTO laybys (id, customer_id, customer_name, customer_phone, customer_email, subtotal_amount, discount_amount, discount_type, discount_value, total_amount, deposit_amount, amount_paid, balance_due, status, items_json, store_id, created_at, business_id)
       VALUES (
         '${laybyId}',
         ${finalCustId},
-        '${clientName.replace(/'/g, "''")}',
-        '${clientPhone.replace(/'/g, "''")}',
-        '${clientEmail.replace(/'/g, "''")}',
+        '${sqlEsc(clientName)}',
+        '${sqlEsc(clientPhone)}',
+        '${sqlEsc(clientEmail)}',
+        ${subtotal.toFixed(2)},
+        ${discountAmt.toFixed(2)},
+        '${sqlEsc(createDiscountType)}',
+        ${rawDiscountVal.toFixed(2)},
         ${total.toFixed(2)},
         ${depositNum.toFixed(2)},
         ${depositNum.toFixed(2)},
         ${(total - depositNum).toFixed(2)},
         'PENDING',
-        '${itemsJson.replace(/'/g, "''")}',
+        '${sqlEsc(itemsJson)}',
         '${sqlEsc(targetBranch)}',
         '${dateStr}',
         '${sqlEsc(activeBizId)}'
@@ -566,14 +761,15 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     
     if (laybyRes.success) {
       const activeCashier = localStorage.getItem('logged_in_user_name') || cashierName || 'Cashier';
-      logEmployeeAudit('LAYBY', 'Created Layby Contract', `Contract #${laybyId} for ${clientName}, Total: K${total.toFixed(2)}, Deposit: K${depositNum.toFixed(2)}`, depositNum, targetBranch, activeCashier);
+      const discountNote = discountAmt > 0 ? `, Subtotal: ${settings.currency}${subtotal.toFixed(2)}, Discount: -${settings.currency}${discountAmt.toFixed(2)}` : '';
+      logEmployeeAudit('LAYBY', 'Created Layby Contract', `Contract #${laybyId} for ${clientName}${discountNote}, Net Total: ${settings.currency}${total.toFixed(2)}, Deposit: ${settings.currency}${depositNum.toFixed(2)}`, depositNum, targetBranch, activeCashier);
 
       // Record initial installment using chosen deposit payment method
       const installmentId = 'inst-' + Math.floor(10000 + Math.random() * 90000);
       runSql(`
         INSERT INTO layby_installments (id, layby_id, amount, payment_method, received_by, created_at, business_id, store_id)
-        VALUES ('${installmentId}', '${laybyId}', ${depositNum.toFixed(2)}, '${initialPayMethod.replace(/'/g, "''")}', '${activeCashier.replace(/'/g, "''")}', '${dateStr}', '${sqlEsc(activeBizId)}', '${sqlEsc(targetBranch)}')
-      `, `Layby: Log initial security deposit +K${depositNum} via ${initialPayMethod}`);
+        VALUES ('${installmentId}', '${laybyId}', ${depositNum.toFixed(2)}, '${sqlEsc(initialPayMethod)}', '${sqlEsc(activeCashier)}', '${dateStr}', '${sqlEsc(activeBizId)}', '${sqlEsc(targetBranch)}')
+      `, `Layby: Log initial security deposit +${settings.currency}${depositNum} via ${initialPayMethod}`);
 
       // Decrement physical warehouse stock instantly to reserve items in the selected branch
       const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
@@ -587,8 +783,12 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       setClientName('');
       setClientPhone('');
       setClientEmail('');
+      setSelectedCustId('');
       setSelectedItems([]);
       setCustomDeposit('');
+      setCreateDiscountType('percent');
+      setCreateDiscountValue('');
+      setCreateFormError(null);
       setInitialPayMethod('Cash');
       setItemSearchQuery('');
       setShowCreateModal(false);
@@ -601,24 +801,105 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
         window.dispatchEvent(new Event('pos_data_updated'));
       } catch (e) {}
       persistTablesToStorage();
-      alert(`Layby account ${laybyId} successfully configured.`);
+      setSuccessMsg(`Layby contract ${laybyId} created${discountAmt > 0 ? ` with ${settings.currency}${discountAmt.toFixed(2)} discount` : ''}.`);
+      setTimeout(() => setSuccessMsg(''), 4500);
     } else {
-      alert('Failed registering layby. Error: ' + laybyRes.error);
+      setCreateFormError('Failed registering layby: ' + (laybyRes.error || 'Unknown database error'));
     }
+  };
+
+  const handleApplyExistingLaybyDiscount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedLayby || selectedLayby.status === 'COMPLETED') return;
+    setEditDiscountError(null);
+
+    const pricing = getLaybyPricingSummary(selectedLayby);
+    const subtotal = pricing.subtotalAmount;
+    const rawVal = Math.max(0, parseFloat(editDiscountValue) || 0);
+    const newDiscountAmt = editDiscountType === 'percent'
+      ? Number(((subtotal * Math.min(100, rawVal)) / 100).toFixed(2))
+      : Number(Math.min(subtotal, rawVal).toFixed(2));
+    const newTotal = Math.max(0, Number((subtotal - newDiscountAmt).toFixed(2)));
+
+    if (newTotal <= 0) {
+      setEditDiscountError('Net contract total after discount must be greater than zero.');
+      return;
+    }
+
+    if (newTotal < selectedLayby.amount_paid - 0.01) {
+      setEditDiscountError(
+        `Discount cannot reduce contract total below amount already paid (${settings.currency}${selectedLayby.amount_paid.toFixed(2)}).`
+      );
+      return;
+    }
+
+    const newDue = Math.max(0, Number((newTotal - selectedLayby.amount_paid).toFixed(2)));
+    const isCompleted = newDue <= 0.01;
+    const finalStatus = isCompleted ? 'COMPLETED' : 'PENDING';
+    const activeBizId = getActiveBusinessId();
+    const storeId = getActiveStoreId(selectedLayby.store_id || activeStore, activeBizId);
+    const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
+
+    runSql(`
+      UPDATE laybys
+      SET subtotal_amount = ${subtotal.toFixed(2)},
+          discount_amount = ${newDiscountAmt.toFixed(2)},
+          discount_type = '${sqlEsc(editDiscountType)}',
+          discount_value = ${rawVal.toFixed(2)},
+          total_amount = ${newTotal.toFixed(2)},
+          balance_due = ${newDue.toFixed(2)},
+          status = '${finalStatus}'
+      WHERE id = '${sqlEsc(selectedLayby.id)}'${bizMatch}
+    `, `Layby: Update discount on ${selectedLayby.id}`);
+
+    if (isCompleted) {
+      recordLaybyCompletionOrder(
+        selectedLayby,
+        subtotal,
+        newDiscountAmt,
+        newTotal,
+        new Date().toISOString(),
+        activeBizId,
+        storeId,
+        cashierName
+      );
+    }
+
+    logEmployeeAudit(
+      'LAYBY',
+      'Updated Layby Discount',
+      `Layby #${selectedLayby.id}: Subtotal ${settings.currency}${subtotal.toFixed(2)}, Discount -${settings.currency}${newDiscountAmt.toFixed(2)}, New Total ${settings.currency}${newTotal.toFixed(2)}`,
+      newDiscountAmt,
+      storeId,
+      cashierName
+    );
+
+    syncAllAccountingSystems(`Layby Discount Updated #${selectedLayby.id}`);
+    loadData();
+    persistTablesToStorage();
+    window.dispatchEvent(new Event('pos_data_updated'));
+    setShowEditDiscount(false);
+    setSuccessMsg(
+      newDiscountAmt > 0
+        ? `Layby discount of ${settings.currency}${newDiscountAmt.toFixed(2)} applied! New contract total: ${settings.currency}${newTotal.toFixed(2)}.`
+        : `Layby discount cleared. Contract total restored to ${settings.currency}${newTotal.toFixed(2)}.`
+    );
+    setTimeout(() => setSuccessMsg(''), 4500);
   };
 
   const handleAddPayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedLayby) return;
+    setPaymentError(null);
 
     const payNum = parseFloat(paymentAmount);
     if (isNaN(payNum) || payNum <= 0) {
-      alert('Enter a valid amount!');
+      setPaymentError('Enter a valid payment amount greater than zero.');
       return;
     }
 
-    if (payNum > selectedLayby.balance_due) {
-      alert(`Cannot overpay! Maximum outstanding balance is only ${settings.currency}${selectedLayby.balance_due.toFixed(2)}.`);
+    if (payNum > selectedLayby.balance_due + 0.01) {
+      setPaymentError(`Cannot overpay! Maximum outstanding balance is only ${settings.currency}${selectedLayby.balance_due.toFixed(2)}.`);
       return;
     }
 
@@ -631,16 +912,17 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     // Record installment
     const addInstSql = `
       INSERT INTO layby_installments (id, layby_id, amount, payment_method, received_by, created_at, business_id, store_id)
-      VALUES ('${instId}', '${sqlEsc(selectedLayby.id)}', ${payNum.toFixed(2)}, '${sqlEsc(payMethod)}', '${cashierName.replace(/'/g, "''")}', '${dateStr}', '${sqlEsc(activeBizId)}', '${sqlEsc(storeId)}')
+      VALUES ('${instId}', '${sqlEsc(selectedLayby.id)}', ${payNum.toFixed(2)}, '${sqlEsc(payMethod)}', '${sqlEsc(cashierName)}', '${dateStr}', '${sqlEsc(activeBizId)}', '${sqlEsc(storeId)}')
     `;
-    const instRes = runSql(addInstSql, `Layby: Collect partial payment +K${payNum.toFixed(2)} on invoice ${selectedLayby.id}`);
+    const instRes = runSql(addInstSql, `Layby: Collect partial payment +${settings.currency}${payNum.toFixed(2)} on invoice ${selectedLayby.id}`);
 
     if (instRes.success) {
-      logEmployeeAudit('LAYBY', 'Recorded Layby Payment', `Layby #${selectedLayby.id}, Payment K${payNum.toFixed(2)} via ${payMethod}, Customer: ${selectedLayby.customer_name}`, payNum, storeId, cashierName);
+      logEmployeeAudit('LAYBY', 'Recorded Layby Payment', `Layby #${selectedLayby.id}, Payment ${settings.currency}${payNum.toFixed(2)} via ${payMethod}, Customer: ${selectedLayby.customer_name}`, payNum, storeId, cashierName);
       const newPaid = selectedLayby.amount_paid + payNum;
-      const newDue = selectedLayby.total_amount - newPaid;
+      const newDue = Math.max(0, Number((selectedLayby.total_amount - newPaid).toFixed(2)));
       const isCompleted = newDue <= 0.01;
       const finalStatus = isCompleted ? 'COMPLETED' : 'PENDING';
+      const pricing = getLaybyPricingSummary(selectedLayby);
 
       // Update layby balance
       runSql(`
@@ -650,82 +932,16 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       `, 'Layby: Update client installment statements');
 
       if (isCompleted) {
-        const orderId = selectedLayby.id;
-        const checkOrder = runSql(`SELECT id FROM orders WHERE id = '${sqlEsc(orderId)}'${bizMatch}`);
-        if (!checkOrder.success || !checkOrder.data || checkOrder.data.length === 0) {
-          runSql(`
-            INSERT INTO orders (id, customerId, orderDate, subtotal, tax, discount, total, paymentMethod, status, store_id, performed_by, business_id)
-            VALUES (
-              '${sqlEsc(orderId)}',
-              ${selectedLayby.customer_id || 'NULL'},
-              '${dateStr}',
-              ${Number(selectedLayby.total_amount || 0).toFixed(2)},
-              0.00,
-              0.00,
-              ${Number(selectedLayby.total_amount || 0).toFixed(2)},
-              'Layby (Paid in Full)',
-              'Completed',
-              '${sqlEsc(storeId)}',
-              '${cashierName.replace(/'/g, "''")}',
-              '${sqlEsc(activeBizId)}'
-            )
-          `, `Layby Completion: Log finished sale ${orderId} into orders ledger`);
-
-          if (selectedLayby.items_json) {
-            try {
-              const items = JSON.parse(selectedLayby.items_json);
-              items.forEach((it: any, idx: number) => {
-                runSql(`
-                  INSERT INTO order_items (id, orderId, productId, quantity, unitPrice, business_id, store_id)
-                  VALUES (
-                    '${sqlEsc(orderId)}_item_${idx + 1}',
-                    '${sqlEsc(orderId)}',
-                    ${it.id || 0},
-                    ${it.quantity || 1},
-                    ${it.unitPrice || it.price || 0},
-                    '${sqlEsc(activeBizId)}',
-                    '${sqlEsc(storeId)}'
-                  )
-                `);
-              });
-            } catch (e) {}
-          }
-        } else {
-          runSql(`
-            UPDATE orders
-            SET status = 'Completed', paymentMethod = 'Layby (Paid in Full)'
-            WHERE id = '${sqlEsc(orderId)}'${bizMatch}
-          `);
-        }
-
-        let parsedLaybyItems: any[] = [];
-        try {
-          parsedLaybyItems = selectedLayby.items_json ? JSON.parse(selectedLayby.items_json) : [];
-        } catch {}
-        syncSaleToFirestoreOfflineSafe({
-          businessId: activeBizId,
+        recordLaybyCompletionOrder(
+          selectedLayby,
+          pricing.subtotalAmount,
+          pricing.discountAmount,
+          pricing.totalAmount,
+          dateStr,
+          activeBizId,
           storeId,
-          customerName: selectedLayby.customer_name || 'Walk-In Customer',
-          order: {
-            id: String(orderId),
-            customerId: selectedLayby.customer_id ? Number(selectedLayby.customer_id) : null,
-            orderDate: dateStr,
-            subtotal: Number(selectedLayby.total_amount || 0),
-            tax: 0,
-            discount: 0,
-            total: Number(selectedLayby.total_amount || 0),
-            paymentMethod: 'Layby (Paid in Full)',
-            status: 'Completed',
-            performed_by: cashierName,
-          },
-          items: (Array.isArray(parsedLaybyItems) ? parsedLaybyItems : []).map((it: any, idx: number) => ({
-            id: `${orderId}_item_${idx + 1}`,
-            productId: Number(it.id || it.productId || 0),
-            productName: it.name || '',
-            quantity: Number(it.quantity || 1),
-            unitPrice: Number(it.unitPrice || it.price || 0),
-          })),
-        });
+          cashierName
+        );
       }
       persistTablesToStorage();
 
@@ -785,6 +1001,8 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
         amountPaidThisTime: payNum,
         previousBalance: selectedLayby.balance_due,
         newBalance: newDue,
+        subtotalAmount: pricing.subtotalAmount,
+        discountAmount: pricing.discountAmount,
         totalContractAmount: selectedLayby.total_amount,
         totalAmountPaidSoFar: newPaid,
         paymentMethod: payMethod,
@@ -956,6 +1174,11 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                       <div className="text-slate-500 font-sans">
                         Paid: <strong className="text-emerald-600 font-mono">{settings.currency}{lay.amount_paid.toFixed(2)}</strong>
                       </div>
+                      {Number(lay.discount_amount || 0) > 0 && (
+                        <div className="text-[10px] font-sans font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">
+                          Disc: -{settings.currency}{Number(lay.discount_amount || 0).toFixed(2)}
+                        </div>
+                      )}
                       <div className="text-slate-500 font-sans">
                         Due: <strong className="text-rose-500 font-mono">{settings.currency}{lay.balance_due.toFixed(2)}</strong>
                       </div>
@@ -1023,20 +1246,126 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                 </div>
 
                 {/* Overall finance stats segment */}
-                <div className="grid grid-cols-3 gap-3 border-t border-slate-100 mt-4 pt-4 text-center">
-                  <div className="bg-slate-50 rounded-lg p-2.5">
-                    <p className="text-[10px] text-slate-400 font-bold uppercase">Total Contract Value</p>
-                    <p className="text-sm font-extrabold font-mono text-slate-700 mt-1">{settings.currency}{selectedLayby.total_amount.toFixed(2)}</p>
-                  </div>
-                  <div className="bg-emerald-50 text-emerald-800 rounded-lg p-2.5">
-                    <p className="text-[10px] text-emerald-600 font-bold uppercase">Settled Payments</p>
-                    <p className="text-sm font-extrabold font-mono mt-1">{settings.currency}{selectedLayby.amount_paid.toFixed(2)}</p>
-                  </div>
-                  <div className={`rounded-lg p-2.5 ${selectedLayby.status === 'COMPLETED' ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800 animate-pulse'}`}>
-                    <p className="text-[10px] font-bold uppercase">Outstanding Balance</p>
-                    <p className="text-sm font-extrabold font-mono mt-1">{settings.currency}{selectedLayby.balance_due.toFixed(2)}</p>
-                  </div>
-                </div>
+                {(() => {
+                  const activePricing = getLaybyPricingSummary(selectedLayby);
+                  return (
+                    <>
+                      <div className="grid grid-cols-3 gap-3 border-t border-slate-100 mt-4 pt-4 text-center">
+                        <div className="bg-slate-50 rounded-lg p-2.5">
+                          <p className="text-[10px] text-slate-400 font-bold uppercase">Total Contract Value</p>
+                          <p className="text-sm font-extrabold font-mono text-slate-700 mt-1">{settings.currency}{selectedLayby.total_amount.toFixed(2)}</p>
+                          {activePricing.discountAmount > 0 && (
+                            <p className="text-[10px] font-bold text-indigo-600 font-mono mt-0.5">
+                              Sub {settings.currency}{activePricing.subtotalAmount.toFixed(2)} • Disc -{settings.currency}{activePricing.discountAmount.toFixed(2)}
+                            </p>
+                          )}
+                        </div>
+                        <div className="bg-emerald-50 text-emerald-800 rounded-lg p-2.5">
+                          <p className="text-[10px] text-emerald-600 font-bold uppercase">Settled Payments</p>
+                          <p className="text-sm font-extrabold font-mono mt-1">{settings.currency}{selectedLayby.amount_paid.toFixed(2)}</p>
+                        </div>
+                        <div className={`rounded-lg p-2.5 ${selectedLayby.status === 'COMPLETED' ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800 animate-pulse'}`}>
+                          <p className="text-[10px] font-bold uppercase">Outstanding Balance</p>
+                          <p className="text-sm font-extrabold font-mono mt-1">{settings.currency}{selectedLayby.balance_due.toFixed(2)}</p>
+                        </div>
+                      </div>
+
+                      {selectedLayby.status !== 'COMPLETED' && (
+                        <div className="mt-3 pt-3 border-t border-slate-100">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                              <Percent size={12} className="text-indigo-600" />
+                              Contract Discount {activePricing.discountAmount > 0 ? `(-${settings.currency}${activePricing.discountAmount.toFixed(2)})` : '(None)'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditDiscountError(null);
+                                setShowEditDiscount(prev => !prev);
+                              }}
+                              className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md text-[10px] font-extrabold uppercase cursor-pointer"
+                            >
+                              {showEditDiscount ? 'Close' : activePricing.discountAmount > 0 ? 'Edit Discount' : 'Apply Discount'}
+                            </button>
+                          </div>
+
+                          {showEditDiscount && (
+                            <form onSubmit={handleApplyExistingLaybyDiscount} className="mt-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl flex flex-col gap-2.5">
+                              {editDiscountError && (
+                                <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] font-bold text-rose-700">
+                                  {editDiscountError}
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  Items Subtotal: <strong className="font-mono text-slate-800">{settings.currency}{activePricing.subtotalAmount.toFixed(2)}</strong>
+                                </span>
+                                <div className="flex bg-white p-0.5 rounded-lg border border-slate-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditDiscountType('percent');
+                                      setEditDiscountValue('');
+                                    }}
+                                    className={`px-2 py-0.5 text-[10px] font-black rounded-md cursor-pointer ${
+                                      editDiscountType === 'percent' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-800'
+                                    }`}
+                                  >
+                                    % Percent
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditDiscountType('fixed');
+                                      setEditDiscountValue('');
+                                    }}
+                                    className={`px-2 py-0.5 text-[10px] font-black rounded-md cursor-pointer ${
+                                      editDiscountType === 'fixed' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-800'
+                                    }`}
+                                  >
+                                    Fixed ({settings.currency})
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  max={editDiscountType === 'percent' ? 100 : activePricing.subtotalAmount}
+                                  value={editDiscountValue}
+                                  onChange={(e) => {
+                                    setEditDiscountError(null);
+                                    setEditDiscountValue(e.target.value);
+                                  }}
+                                  placeholder={editDiscountType === 'percent' ? 'Discount % (e.g. 10)' : `Discount amount (${settings.currency})`}
+                                  className="flex-1 min-w-[140px] px-3 py-1.5 text-xs font-bold font-mono bg-white border border-slate-200 rounded-lg text-slate-800"
+                                />
+                                <button
+                                  type="submit"
+                                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold rounded-lg cursor-pointer uppercase"
+                                >
+                                  Save Discount
+                                </button>
+                                {activePricing.discountAmount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditDiscountValue('0');
+                                    }}
+                                    className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg cursor-pointer"
+                                  >
+                                    Zero
+                                  </button>
+                                )}
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Items details breakdown */}
@@ -1073,6 +1402,12 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                     </div>
                   )}
 
+                  {paymentError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold rounded-lg mb-3">
+                      {paymentError}
+                    </div>
+                  )}
+
                   <form onSubmit={handleAddPayment} className="flex flex-wrap gap-3 items-end">
                     <div className="flex-1 min-w-[150px] flex flex-col gap-1.5">
                       <label className="text-[10px] text-slate-400 font-extrabold uppercase">Payment Amount ({settings.currency})</label>
@@ -1080,7 +1415,10 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                         type="number"
                         step="0.01"
                         value={paymentAmount}
-                        onChange={(e) => setPaymentAmount(e.target.value)}
+                        onChange={(e) => {
+                          setPaymentError(null);
+                          setPaymentAmount(e.target.value);
+                        }}
                         placeholder={`e.g. ${selectedLayby.balance_due}`}
                         className="px-3 py-1.5 text-xs font-bold bg-slate-50 border border-slate-200 focus:bg-white rounded-lg w-full text-slate-800"
                       />
@@ -1386,9 +1724,93 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                   </div>
                 )}
 
+                {createFormError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold rounded-lg">
+                    {createFormError}
+                  </div>
+                )}
+
+                {/* Layby Discount Control */}
+                {selectedItems.length > 0 && (() => {
+                  const itemsSubtotal = calculateItemsSubtotal();
+                  const discountAmt = calculateCreateDiscountAmount(itemsSubtotal);
+                  return (
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col gap-2">
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="text-[10px] text-slate-500 font-extrabold uppercase flex items-center gap-1">
+                          <Percent size={12} className="text-indigo-600" />
+                          Apply Layby Discount (Optional)
+                        </span>
+                        <div className="flex bg-white p-0.5 rounded-lg border border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreateDiscountType('percent');
+                              setCreateDiscountValue('');
+                            }}
+                            className={`px-2 py-0.5 text-[9.5px] font-black rounded-md cursor-pointer transition-all ${
+                              createDiscountType === 'percent' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            % Percent
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreateDiscountType('fixed');
+                              setCreateDiscountValue('');
+                            }}
+                            className={`px-2 py-0.5 text-[9.5px] font-black rounded-md cursor-pointer transition-all ${
+                              createDiscountType === 'fixed' ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:text-slate-800'
+                            }`}
+                          >
+                            Fixed ({settings.currency})
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          max={createDiscountType === 'percent' ? 100 : itemsSubtotal}
+                          placeholder={createDiscountType === 'percent' ? 'Enter discount percentage (e.g. 10)' : `Enter discount amount (${settings.currency})`}
+                          value={createDiscountValue}
+                          onChange={(e) => {
+                            setCreateFormError(null);
+                            const maxLimit = createDiscountType === 'percent' ? 100 : itemsSubtotal;
+                            const raw = e.target.value;
+                            if (raw === '') {
+                              setCreateDiscountValue('');
+                              return;
+                            }
+                            const clamped = Math.min(maxLimit, Math.max(0, parseFloat(raw) || 0));
+                            setCreateDiscountValue(String(clamped));
+                          }}
+                          className="flex-1 px-2.5 py-1.5 text-xs font-bold font-mono bg-white border border-slate-200 rounded-md focus:outline-hidden focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                        />
+                        {discountAmt > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setCreateDiscountValue('')}
+                            className="px-2.5 py-1.5 bg-rose-50 text-rose-600 border border-rose-200 rounded-md text-[10px] font-bold hover:bg-rose-100 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Totals & Downpayment amount input */}
                 <div className="bg-slate-900 text-white p-3.5 rounded-lg flex flex-col sm:flex-row justify-between items-center gap-3">
                   <div className="text-center sm:text-left">
+                    {calculateCreateDiscountAmount(calculateItemsSubtotal()) > 0 && (
+                      <div className="text-[10px] font-mono text-slate-300 mb-0.5">
+                        Subtotal: {settings.currency}{calculateItemsSubtotal().toFixed(2)} • Disc: <span className="text-rose-400">-{settings.currency}{calculateCreateDiscountAmount(calculateItemsSubtotal()).toFixed(2)}</span>
+                      </div>
+                    )}
                     <p className="text-[10px] text-slate-400 font-mono uppercase font-semibold">Total Contract Value</p>
                     <p className="text-lg font-mono font-extrabold text-emerald-400">{settings.currency}{calculateGrandTotal().toFixed(2)}</p>
                   </div>
@@ -1398,8 +1820,12 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                       <label className="text-[9px] text-slate-350 font-sans uppercase">Security Downpayment ({settings.currency})</label>
                       <input
                         type="number"
+                        step="0.01"
                         value={customDeposit}
-                        onChange={(e) => setCustomDeposit(e.target.value)}
+                        onChange={(e) => {
+                          setCreateFormError(null);
+                          setCustomDeposit(e.target.value);
+                        }}
                         placeholder={`Min: ${(calculateGrandTotal() * 0.2).toFixed(2)}`}
                         className="px-2 py-1.5 text-xs bg-slate-800 text-white rounded-md border border-slate-700 font-bold focus:outline-hidden text-center"
                       />
@@ -1426,7 +1852,10 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                 <div className="flex justify-end gap-3 shrink-0 pt-2 border-t border-slate-100">
                   <button
                     type="button"
-                    onClick={() => setShowCreateModal(false)}
+                    onClick={() => {
+                      setCreateFormError(null);
+                      setShowCreateModal(false);
+                    }}
                     className="px-4 py-2 bg-slate-105 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-200 cursor-pointer"
                   >
                     CANCEL
@@ -1539,6 +1968,18 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
 
                   {/* Financial calculations & the BRAND NEW BALANCE */}
                   <div className="border-t border-slate-200 pt-2 flex flex-col gap-1 text-[11px]">
+                    {Number(activeInstReceipt.discountAmount || 0) > 0 && (
+                      <>
+                        <div className="flex justify-between items-center text-[10px] text-slate-550">
+                          <span>Items Subtotal:</span>
+                          <span className="font-mono font-semibold text-slate-700">{settings.currency}{Number(activeInstReceipt.subtotalAmount || activeInstReceipt.totalContractAmount).toFixed(2)}</span>
+                        </div>
+                        <div className="flex justify-between items-center text-[10px] text-rose-600 font-bold">
+                          <span>Layby Discount:</span>
+                          <span className="font-mono">-{settings.currency}{Number(activeInstReceipt.discountAmount || 0).toFixed(2)}</span>
+                        </div>
+                      </>
+                    )}
                     <div className="flex justify-between items-center text-[10px] text-slate-550">
                       <span>Total Contract Value:</span>
                       <span className="font-mono font-bold text-slate-700">{settings.currency}{activeInstReceipt.totalContractAmount.toFixed(2)}</span>

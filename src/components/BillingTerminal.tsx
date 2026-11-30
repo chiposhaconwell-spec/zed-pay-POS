@@ -999,9 +999,9 @@ export default function BillingTerminal({
             customerId: l.customer_id,
             customer_name: l.customer_name || 'Layby Client',
             orderDate: l.created_at,
-            subtotal: Number(l.total_amount || 0),
+            subtotal: Number(l.subtotal_amount || 0) > 0 ? Number(l.subtotal_amount) : (Number(l.total_amount || 0) + Number(l.discount_amount || 0)),
             tax: 0,
-            discount: 0,
+            discount: Number(l.discount_amount || 0),
             total: Number(l.total_amount || 0),
             paymentMethod: isFinished
               ? `Layby (Finished - Paid K${Number(l.total_amount || 0).toFixed(2)})`
