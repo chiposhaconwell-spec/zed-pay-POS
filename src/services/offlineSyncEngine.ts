@@ -1216,50 +1216,103 @@ export async function processOfflineSyncQueue(options?: {
     // Sort chronologically so earlier mutations sync in order
     candidates.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
+    // Coalesce multiple mutations targeting the same record or same ledger table
+    // so we don't upload the same ledger document 20 times in one sync pass
+    const DEDICATED_SUBCOL_TABLES = new Set([
+      'businesses',
+      'stores',
+      'products',
+      'store_products',
+      'customers',
+      'orders',
+      'order_items',
+    ]);
+    const ledgerTableRepresentatives = new Map<string, { primary: SyncQueueEntry; siblings: SyncQueueEntry[] }>();
+    const directCandidates: SyncQueueEntry[] = [];
+
     for (const entry of candidates) {
-      if (!isEffectiveOnline()) break;
-      processed++;
-
-      if (simulatedFirestoreFailureMode) {
-        markRecordSyncFailed(
-          entry.businessId,
-          entry.tableName,
-          entry.recordId,
-          'Simulated Firestore network/unavailable error'
-        );
-        failed++;
-        continue;
-      }
-
-      if (!processor) {
-        // Keep PENDING_SYNC until cloud processor is attached
-        continue;
-      }
-
-      const sendVersion = entry.version;
-      try {
-        const res = await processor(entry);
-        if (res.success) {
-          markRecordSynced(entry.businessId, entry.tableName, entry.recordId, sendVersion);
-          synced++;
+      if (!DEDICATED_SUBCOL_TABLES.has(entry.tableName)) {
+        const ledgerGroupKey = `${entry.businessId}::${entry.tableName}`;
+        const existingGroup = ledgerTableRepresentatives.get(ledgerGroupKey);
+        if (existingGroup) {
+          existingGroup.siblings.push(entry);
+          // Use the latest entry as the primary trigger
+          existingGroup.primary = entry;
         } else {
-          markRecordSyncFailed(
-            entry.businessId,
-            entry.tableName,
-            entry.recordId,
-            res.error || 'Cloud write unconfirmed'
-          );
-          failed++;
+          ledgerTableRepresentatives.set(ledgerGroupKey, {
+            primary: entry,
+            siblings: [entry],
+          });
         }
-      } catch (err: any) {
-        markRecordSyncFailed(
-          entry.businessId,
-          entry.tableName,
-          entry.recordId,
-          err?.message || 'Exception during cloud sync'
-        );
-        failed++;
+      } else {
+        directCandidates.push(entry);
       }
+    }
+
+    const workUnits: Array<{ primary: SyncQueueEntry; siblings: SyncQueueEntry[] }> = [
+      ...directCandidates.map((entry) => ({ primary: entry, siblings: [entry] })),
+      ...Array.from(ledgerTableRepresentatives.values()),
+    ];
+
+    const CONCURRENCY_LIMIT = 8;
+    for (let i = 0; i < workUnits.length; i += CONCURRENCY_LIMIT) {
+      if (!isEffectiveOnline()) break;
+      const chunk = workUnits.slice(i, i + CONCURRENCY_LIMIT);
+
+      await Promise.all(
+        chunk.map(async (unit) => {
+          if (!isEffectiveOnline()) return;
+          const { primary, siblings } = unit;
+          processed += siblings.length;
+
+          if (simulatedFirestoreFailureMode) {
+            for (const item of siblings) {
+              markRecordSyncFailed(
+                item.businessId,
+                item.tableName,
+                item.recordId,
+                'Simulated Firestore network/unavailable error'
+              );
+              failed++;
+            }
+            return;
+          }
+
+          if (!processor) {
+            return;
+          }
+
+          try {
+            const res = await processor(primary);
+            if (res.success) {
+              for (const item of siblings) {
+                markRecordSynced(item.businessId, item.tableName, item.recordId, item.version);
+                synced++;
+              }
+            } else {
+              for (const item of siblings) {
+                markRecordSyncFailed(
+                  item.businessId,
+                  item.tableName,
+                  item.recordId,
+                  res.error || 'Cloud write unconfirmed'
+                );
+                failed++;
+              }
+            }
+          } catch (err: any) {
+            for (const item of siblings) {
+              markRecordSyncFailed(
+                item.businessId,
+                item.tableName,
+                item.recordId,
+                err?.message || 'Exception during cloud sync'
+              );
+              failed++;
+            }
+          }
+        })
+      );
     }
   } finally {
     isCurrentlySyncing = false;

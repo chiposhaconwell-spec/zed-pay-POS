@@ -337,27 +337,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       stocktakeFrequency: String(s.stocktake_frequency || 'weekly'),
     }));
 
-    if (cleanStores.length > 0) {
-      await db
-        .insert(stores)
-        .values(cleanStores)
-        .onConflictDoUpdate({
-          target: stores.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            name: sql`excluded."name"`,
-            location: sql`excluded."location"`,
-            phone: sql`excluded."phone"`,
-            email: sql`excluded."email"`,
-            allowDiscounts: sql`excluded."allow_discounts"`,
-            allowRefunds: sql`excluded."allow_refunds"`,
-            allowLaybys: sql`excluded."allow_laybys"`,
-            requireManagerDiscount: sql`excluded."require_manager_discount"`,
-            stocktakeFrequency: sql`excluded."stocktake_frequency"`,
-          },
-        });
-    }
-
     const prodRows = Array.isArray(tables.products) ? tables.products : [];
     const seenSkus = new Set<string>();
     const cleanProducts = dedupeByKey(
@@ -385,28 +364,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       };
     });
 
-    if (cleanProducts.length > 0) {
-      await db
-        .insert(products)
-        .values(cleanProducts)
-        .onConflictDoUpdate({
-          target: products.id,
-          set: {
-            name: sql`excluded."name"`,
-            sku: sql`excluded."sku"`,
-            category: sql`excluded."category"`,
-            price: sql`excluded."price"`,
-            cost: sql`excluded."cost"`,
-            stock: sql`excluded."stock"`,
-            imageUrl: sql`excluded."image_url"`,
-            businessId: sql`excluded."business_id"`,
-            isService: sql`excluded."is_service"`,
-            batchNumber: sql`excluded."batch_number"`,
-            expiryDate: sql`excluded."expiry_date"`,
-          },
-        });
-    }
-
     const custRows = Array.isArray(tables.customers) ? tables.customers : [];
     const cleanCustomers = dedupeByKey(
       custRows.filter((c: any) => c && c.id !== undefined && c.id !== null),
@@ -422,25 +379,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       taxBand: String(c.tax_band || 'A - Standard Rate (16%)'),
       businessId: String(c.business_id || bizId),
     }));
-
-    if (cleanCustomers.length > 0) {
-      await db
-        .insert(customers)
-        .values(cleanCustomers)
-        .onConflictDoUpdate({
-          target: customers.id,
-          set: {
-            name: sql`excluded."name"`,
-            phone: sql`excluded."phone"`,
-            email: sql`excluded."email"`,
-            loyalPoints: sql`excluded."loyal_points"`,
-            tpin: sql`excluded."tpin"`,
-            zraConnected: sql`excluded."zra_connected"`,
-            taxBand: sql`excluded."tax_band"`,
-            businessId: sql`excluded."business_id"`,
-          },
-        });
-    }
 
     const orderRows = Array.isArray(tables.orders) ? tables.orders : [];
     const cleanOrders = dedupeByKey(
@@ -461,22 +399,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       performedBy: String(o.performed_by || 'owner'),
     }));
 
-    if (cleanOrders.length > 0) {
-      await db
-        .insert(orders)
-        .values(cleanOrders)
-        .onConflictDoUpdate({
-          target: orders.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            status: sql`excluded."status"`,
-            total: sql`excluded."total"`,
-            paymentMethod: sql`excluded."payment_method"`,
-            storeId: sql`excluded."store_id"`,
-          },
-        });
-    }
-
     const itemRows = Array.isArray(tables.order_items) ? tables.order_items : [];
     const cleanOrderItems = dedupeByKey(
       itemRows.filter((oi: any) => oi && oi.id),
@@ -490,10 +412,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       quantity: Number(oi.quantity || 1),
       unitPrice: String(Number(oi.unitPrice || 0).toFixed(2)),
     }));
-
-    if (cleanOrderItems.length > 0) {
-      await db.insert(orderItems).values(cleanOrderItems).onConflictDoNothing();
-    }
 
     const bizPrefix = `${bizId}::`;
 
@@ -514,22 +432,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       storeId: String(j.store_id || primaryStoreId),
       performedBy: String(j.performed_by || 'system'),
     }));
-
-    await db.delete(doubleEntryJournal).where(sql`LEFT(${doubleEntryJournal.id}, ${bizPrefix.length}) = ${bizPrefix}`);
-    if (cleanJournal.length > 0) {
-      await db
-        .insert(doubleEntryJournal)
-        .values(cleanJournal)
-        .onConflictDoUpdate({
-          target: doubleEntryJournal.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            amount: sql`excluded."amount"`,
-            description: sql`excluded."description"`,
-            storeId: sql`excluded."store_id"`,
-          },
-        });
-    }
 
     const rrRows = Array.isArray(tables.receipt_refund_ledger) ? tables.receipt_refund_ledger : [];
     const cleanRR = dedupeByKey(
@@ -554,22 +456,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       notes: String(r.journal_ref || ''),
     }));
 
-    await db.delete(receiptRefundLedger).where(sql`LEFT(${receiptRefundLedger.id}, ${bizPrefix.length}) = ${bizPrefix}`);
-    if (cleanRR.length > 0) {
-      await db
-        .insert(receiptRefundLedger)
-        .values(cleanRR)
-        .onConflictDoUpdate({
-          target: receiptRefundLedger.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            status: sql`excluded."status"`,
-            grossAmount: sql`excluded."gross_amount"`,
-            storeId: sql`excluded."store_id"`,
-          },
-        });
-    }
-
     const cfRows = Array.isArray(tables.cash_flow_ledger) ? tables.cash_flow_ledger : [];
     const cleanCF = dedupeByKey(
       cfRows.filter((cf: any) => cf && cf.id),
@@ -592,22 +478,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       };
     });
 
-    await db.delete(cashFlowLedger).where(sql`LEFT(${cashFlowLedger.id}, ${bizPrefix.length}) = ${bizPrefix}`);
-    if (cleanCF.length > 0) {
-      await db
-        .insert(cashFlowLedger)
-        .values(cleanCF)
-        .onConflictDoUpdate({
-          target: cashFlowLedger.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            signedAmount: sql`excluded."signed_amount"`,
-            amount: sql`excluded."amount"`,
-            storeId: sql`excluded."store_id"`,
-          },
-        });
-    }
-
     const pmRows = Array.isArray(tables.payment_method_ledger) ? tables.payment_method_ledger : [];
     const cleanPM = dedupeByKey(
       pmRows.filter((pm: any) => pm && pm.id),
@@ -625,26 +495,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       txCount: Number(pm.transaction_count || 0),
       updatedAt: nowIso,
     }));
-
-    await db.delete(paymentMethodLedger).where(sql`LEFT(${paymentMethodLedger.methodKey}, ${bizPrefix.length}) = ${bizPrefix}`);
-    if (cleanPM.length > 0) {
-      await db
-        .insert(paymentMethodLedger)
-        .values(cleanPM)
-        .onConflictDoUpdate({
-          target: paymentMethodLedger.methodKey,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            storeId: sql`excluded."store_id"`,
-            grossInflows: sql`excluded."gross_inflows"`,
-            refundOutflows: sql`excluded."refund_outflows"`,
-            expenseOutflows: sql`excluded."expense_outflows"`,
-            netBalance: sql`excluded."net_balance"`,
-            txCount: sql`excluded."tx_count"`,
-            updatedAt: sql`excluded."updated_at"`,
-          },
-        });
-    }
 
     const cuRows = Array.isArray(tables.cash_ups) ? tables.cash_ups : [];
     const cleanCashUps = dedupeByKey(
@@ -666,24 +516,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       createdAt: String(cu.created_at || nowIso),
     }));
 
-    if (cleanCashUps.length > 0) {
-      await db
-        .insert(cashUps)
-        .values(cleanCashUps)
-        .onConflictDoUpdate({
-          target: cashUps.id,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            expectedCash: sql`excluded."expected_cash"`,
-            actualCash: sql`excluded."actual_cash"`,
-            variance: sql`excluded."variance"`,
-            expectedCard: sql`excluded."expected_card"`,
-            expectedMobile: sql`excluded."expected_mobile"`,
-            notes: sql`excluded."notes"`,
-          },
-        });
-    }
-
     const fsRows = Array.isArray(tables.financial_statements_ledger) ? tables.financial_statements_ledger : [];
     const cleanFS = dedupeByKey(
       fsRows.filter((fs: any) => fs && fs.id),
@@ -698,23 +530,6 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       storeId: String(fs.store_id || primaryStoreId),
       updatedAt: nowIso,
     }));
-
-    await db.delete(financialStatementsLedger).where(sql`LEFT(${financialStatementsLedger.statementKey}, ${bizPrefix.length}) = ${bizPrefix}`);
-    if (cleanFS.length > 0) {
-      await db
-        .insert(financialStatementsLedger)
-        .values(cleanFS)
-        .onConflictDoUpdate({
-          target: financialStatementsLedger.statementKey,
-          set: {
-            businessId: sql`excluded."business_id"`,
-            lineItem: sql`excluded."line_item"`,
-            amount: sql`excluded."amount"`,
-            storeId: sql`excluded."store_id"`,
-            updatedAt: sql`excluded."updated_at"`,
-          },
-        });
-    }
 
     const alRows = Array.isArray(tables.audit_logs) ? tables.audit_logs.slice(0, 100) : [];
     const cleanAL = dedupeByKey(
@@ -732,9 +547,197 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       createdAt: String(al.created_at || nowIso),
     }));
 
-    if (cleanAL.length > 0) {
-      await db.insert(auditLogs).values(cleanAL).onConflictDoNothing();
-    }
+    await Promise.all([
+      cleanStores.length > 0
+        ? db
+            .insert(stores)
+            .values(cleanStores)
+            .onConflictDoUpdate({
+              target: stores.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                name: sql`excluded."name"`,
+                location: sql`excluded."location"`,
+                phone: sql`excluded."phone"`,
+                email: sql`excluded."email"`,
+                allowDiscounts: sql`excluded."allow_discounts"`,
+                allowRefunds: sql`excluded."allow_refunds"`,
+                allowLaybys: sql`excluded."allow_laybys"`,
+                requireManagerDiscount: sql`excluded."require_manager_discount"`,
+                stocktakeFrequency: sql`excluded."stocktake_frequency"`,
+              },
+            })
+        : Promise.resolve(),
+      cleanProducts.length > 0
+        ? db
+            .insert(products)
+            .values(cleanProducts)
+            .onConflictDoUpdate({
+              target: products.id,
+              set: {
+                name: sql`excluded."name"`,
+                sku: sql`excluded."sku"`,
+                category: sql`excluded."category"`,
+                price: sql`excluded."price"`,
+                cost: sql`excluded."cost"`,
+                stock: sql`excluded."stock"`,
+                imageUrl: sql`excluded."image_url"`,
+                businessId: sql`excluded."business_id"`,
+                isService: sql`excluded."is_service"`,
+                batchNumber: sql`excluded."batch_number"`,
+                expiryDate: sql`excluded."expiry_date"`,
+              },
+            })
+        : Promise.resolve(),
+      cleanCustomers.length > 0
+        ? db
+            .insert(customers)
+            .values(cleanCustomers)
+            .onConflictDoUpdate({
+              target: customers.id,
+              set: {
+                name: sql`excluded."name"`,
+                phone: sql`excluded."phone"`,
+                email: sql`excluded."email"`,
+                loyalPoints: sql`excluded."loyal_points"`,
+                tpin: sql`excluded."tpin"`,
+                zraConnected: sql`excluded."zra_connected"`,
+                taxBand: sql`excluded."tax_band"`,
+                businessId: sql`excluded."business_id"`,
+              },
+            })
+        : Promise.resolve(),
+      (async () => {
+        if (cleanOrders.length > 0) {
+          await db
+            .insert(orders)
+            .values(cleanOrders)
+            .onConflictDoUpdate({
+              target: orders.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                status: sql`excluded."status"`,
+                total: sql`excluded."total"`,
+                paymentMethod: sql`excluded."payment_method"`,
+                storeId: sql`excluded."store_id"`,
+              },
+            });
+        }
+        if (cleanOrderItems.length > 0) {
+          await db.insert(orderItems).values(cleanOrderItems).onConflictDoNothing();
+        }
+      })(),
+      (async () => {
+        await db.delete(doubleEntryJournal).where(sql`LEFT(${doubleEntryJournal.id}, ${bizPrefix.length}) = ${bizPrefix}`);
+        if (cleanJournal.length > 0) {
+          await db
+            .insert(doubleEntryJournal)
+            .values(cleanJournal)
+            .onConflictDoUpdate({
+              target: doubleEntryJournal.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                amount: sql`excluded."amount"`,
+                description: sql`excluded."description"`,
+                storeId: sql`excluded."store_id"`,
+              },
+            });
+        }
+      })(),
+      (async () => {
+        await db.delete(receiptRefundLedger).where(sql`LEFT(${receiptRefundLedger.id}, ${bizPrefix.length}) = ${bizPrefix}`);
+        if (cleanRR.length > 0) {
+          await db
+            .insert(receiptRefundLedger)
+            .values(cleanRR)
+            .onConflictDoUpdate({
+              target: receiptRefundLedger.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                status: sql`excluded."status"`,
+                grossAmount: sql`excluded."gross_amount"`,
+                storeId: sql`excluded."store_id"`,
+              },
+            });
+        }
+      })(),
+      (async () => {
+        await db.delete(cashFlowLedger).where(sql`LEFT(${cashFlowLedger.id}, ${bizPrefix.length}) = ${bizPrefix}`);
+        if (cleanCF.length > 0) {
+          await db
+            .insert(cashFlowLedger)
+            .values(cleanCF)
+            .onConflictDoUpdate({
+              target: cashFlowLedger.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                signedAmount: sql`excluded."signed_amount"`,
+                amount: sql`excluded."amount"`,
+                storeId: sql`excluded."store_id"`,
+              },
+            });
+        }
+      })(),
+      (async () => {
+        await db.delete(paymentMethodLedger).where(sql`LEFT(${paymentMethodLedger.methodKey}, ${bizPrefix.length}) = ${bizPrefix}`);
+        if (cleanPM.length > 0) {
+          await db
+            .insert(paymentMethodLedger)
+            .values(cleanPM)
+            .onConflictDoUpdate({
+              target: paymentMethodLedger.methodKey,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                storeId: sql`excluded."store_id"`,
+                grossInflows: sql`excluded."gross_inflows"`,
+                refundOutflows: sql`excluded."refund_outflows"`,
+                expenseOutflows: sql`excluded."expense_outflows"`,
+                netBalance: sql`excluded."net_balance"`,
+                txCount: sql`excluded."tx_count"`,
+                updatedAt: sql`excluded."updated_at"`,
+              },
+            });
+        }
+      })(),
+      cleanCashUps.length > 0
+        ? db
+            .insert(cashUps)
+            .values(cleanCashUps)
+            .onConflictDoUpdate({
+              target: cashUps.id,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                expectedCash: sql`excluded."expected_cash"`,
+                actualCash: sql`excluded."actual_cash"`,
+                variance: sql`excluded."variance"`,
+                expectedCard: sql`excluded."expected_card"`,
+                expectedMobile: sql`excluded."expected_mobile"`,
+                notes: sql`excluded."notes"`,
+              },
+            })
+        : Promise.resolve(),
+      (async () => {
+        await db.delete(financialStatementsLedger).where(sql`LEFT(${financialStatementsLedger.statementKey}, ${bizPrefix.length}) = ${bizPrefix}`);
+        if (cleanFS.length > 0) {
+          await db
+            .insert(financialStatementsLedger)
+            .values(cleanFS)
+            .onConflictDoUpdate({
+              target: financialStatementsLedger.statementKey,
+              set: {
+                businessId: sql`excluded."business_id"`,
+                lineItem: sql`excluded."line_item"`,
+                amount: sql`excluded."amount"`,
+                storeId: sql`excluded."store_id"`,
+                updatedAt: sql`excluded."updated_at"`,
+              },
+            });
+        }
+      })(),
+      cleanAL.length > 0
+        ? db.insert(auditLogs).values(cleanAL).onConflictDoNothing()
+        : Promise.resolve(),
+    ]);
   } catch (relErr: any) {
     console.warn('[CloudSQL Sync] Relational table mirror warning:', relErr?.message || relErr);
   }

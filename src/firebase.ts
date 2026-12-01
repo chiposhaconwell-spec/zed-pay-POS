@@ -147,7 +147,7 @@ function normalizeFirebasePassword(rawPassword: string): string {
 
 let isFirestoreNetworkDisabled = false;
 let lastAuthNetworkFailureAt = 0;
-const AUTH_NETWORK_RETRY_COOLDOWN_MS = 30000;
+const AUTH_NETWORK_RETRY_COOLDOWN_MS = 3500;
 
 function isNetworkOrOfflineAuthError(err: any): boolean {
   const code = String(err?.code || '').toLowerCase();
@@ -173,13 +173,15 @@ async function setFirestoreOfflineMode(): Promise<void> {
   }
 }
 
-export async function ensureFirestoreOnlineIfReachable(): Promise<boolean> {
+export async function ensureFirestoreOnlineIfReachable(options?: { forceResetCooldown?: boolean }): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     await setFirestoreOfflineMode();
     return false;
   }
 
-  if (lastAuthNetworkFailureAt > 0 && Date.now() - lastAuthNetworkFailureAt < AUTH_NETWORK_RETRY_COOLDOWN_MS) {
+  if (options?.forceResetCooldown) {
+    lastAuthNetworkFailureAt = 0;
+  } else if (lastAuthNetworkFailureAt > 0 && Date.now() - lastAuthNetworkFailureAt < AUTH_NETWORK_RETRY_COOLDOWN_MS) {
     await setFirestoreOfflineMode();
     return false;
   }
@@ -210,7 +212,7 @@ export async function syncFirebaseUserWithBackend(user: User | null) {
   if (!user) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), 4000);
+  const timerId = setTimeout(() => controller.abort(), 3000);
   try {
     const idToken = await user.getIdToken();
     await fetch('/api/auth/sync', {
@@ -268,6 +270,71 @@ export async function signInWithCredentialHash(
     }
     return null;
   }
+}
+
+/**
+ * Automatically ensures auth.currentUser is signed in for the target business workspace
+ * when an offline-created session or cold refresh resumes online synchronisation.
+ */
+export async function ensureAuthenticatedForBusinessSync(businessId?: string): Promise<User | null> {
+  try {
+    await auth.authStateReady();
+  } catch {}
+  if (auth.currentUser) return auth.currentUser;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+
+  const cleanBizId = String(businessId || '').trim();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const rawWs = localStorage.getItem('pos_unlocked_workspaces_v1');
+      if (rawWs) {
+        const parsed = JSON.parse(rawWs);
+        if (Array.isArray(parsed)) {
+          const match = cleanBizId
+            ? parsed.find((w: any) => String(w?.businessId || '').trim() === cleanBizId && w?.credentialHash)
+            : parsed.find((w: any) => w?.credentialHash);
+          if (match?.credentialHash) {
+            const u = await signInWithCredentialHash(match.credentialHash, match.fullName || match.businessName);
+            if (u) return u;
+          }
+        }
+      }
+    }
+
+    if (cleanBizId && cleanBizId !== 'default_biz') {
+      const memRes = runSql(
+        `SELECT * FROM business_memberships WHERE business_id = '${sqlEsc(cleanBizId)}'`,
+        'Auto Auth: Lookup local business membership',
+        true
+      );
+      if (memRes.success && Array.isArray(memRes.data) && memRes.data.length > 0) {
+        const ownerMem =
+          memRes.data.find((m: any) => m?.role === 'owner' && m?.credential_hash) ||
+          memRes.data.find((m: any) => m?.credential_hash);
+        if (ownerMem?.credential_hash) {
+          const u = await signInWithCredentialHash(ownerMem.credential_hash, ownerMem.full_name);
+          if (u) return u;
+        }
+      }
+
+      const bizRes = runSql(
+        `SELECT * FROM businesses WHERE id = '${sqlEsc(cleanBizId)}'`,
+        'Auto Auth: Lookup local business credentials',
+        true
+      );
+      if (bizRes.success && Array.isArray(bizRes.data) && bizRes.data.length > 0) {
+        const b = bizRes.data[0];
+        if (b?.email && b?.password && b.password !== 'cloud_recovered') {
+          const hash = computeCredentialHashSync(b.email, b.password);
+          if (hash) {
+            const u = await signInWithCredentialHash(hash, b.owner || b.name);
+            if (u) return u;
+          }
+        }
+      }
+    }
+  } catch {}
+  return auth.currentUser;
 }
 
 // Strict (email + password) Firebase Auth: never collides when same email belongs to multiple shops with different passwords
@@ -2401,6 +2468,7 @@ export async function prepareIdempotentCompanyRegistration(params: {
 // CLOUD BACKUP (AlaSQL Local -> Firestore Relational + Firebase Storage)
 // ============================================================================
 const inFlightCloudBackups = new Map<string, Promise<{ success: boolean; details: string }>>();
+const verifiedParentBizOwnerCache = new Map<string, { ownerUid: string; verifiedAt: number }>();
 
 export async function backupToCloud(
   businessId: string,
@@ -2423,7 +2491,11 @@ export async function backupToCloud(
   }
 
   const backupPromise = (async (): Promise<{ success: boolean; details: string }> => {
+  await ensureAuthenticatedForBusinessSync(cleanTargetId);
   if (!auth.currentUser) {
+    if (options?.silentIfNotOwner) {
+      return { success: false, details: 'Deferred Firestore sync: waiting for Firebase Auth session.' };
+    }
     throw new Error('You must be signed in (Email/Password or Google) to sync with Firebase Cloud.');
   }
 
@@ -2438,8 +2510,10 @@ export async function backupToCloud(
   let isOnline = await ensureFirestoreOnlineIfReachable();
 
   // Ensure all double-entry accounting ledgers & memberships are up to date before backing up
-  syncAllAccountingSystems('Firebase Cloud Backup');
-  syncUsersAndMembershipsFromLegacyTables(businessId);
+  await runWithHydrationGuard(() => {
+    syncAllAccountingSystems('Firebase Cloud Backup');
+    syncUsersAndMembershipsFromLegacyTables(businessId);
+  });
 
   const safeBizId = sanitizeIdForFirestore(businessId, 'biz');
   const cleanBizId = sqlEsc(businessId);
@@ -2530,9 +2604,16 @@ export async function backupToCloud(
       existingSnap = await getDocFromCache(bizRef).catch(() => null);
     }
 
+    const canProvisionValidOwnerCompany =
+      options?.allowCreateCompanyDoc ||
+      (Boolean(biz && biz.id && biz.id !== 'default_biz' && !isBusinessPermanentlyDeleted(biz.id)) &&
+        isCurrentUserAuthorizedBusinessOwner(businessId) &&
+        !isBusinessCloudMarkedUnlinked(safeBizId));
+
     if (existingSnap && existingSnap.exists()) {
       const existingData = existingSnap.data();
       resolvedParentOwnerUid = String(existingData.ownerUid || resolvedParentOwnerUid);
+      verifiedParentBizOwnerCache.set(safeBizId, { ownerUid: resolvedParentOwnerUid, verifiedAt: Date.now() });
       setBusinessCloudUnlinkedFlag(safeBizId, false);
       const preservedModeration: Record<string, any> = {};
       if (existingData.status !== undefined) preservedModeration.status = existingData.status;
@@ -2557,7 +2638,7 @@ export async function backupToCloud(
         bizPath,
         isOnline
       );
-    } else if (options?.allowCreateCompanyDoc) {
+    } else if (canProvisionValidOwnerCompany) {
       resolvedParentOwnerUid = currentUid;
       isOnline = await writeDocOfflineAware(
         bizRef,
@@ -2574,16 +2655,14 @@ export async function backupToCloud(
         bizPath,
         isOnline
       );
+      verifiedParentBizOwnerCache.set(safeBizId, { ownerUid: currentUid, verifiedAt: Date.now() });
       setBusinessCloudUnlinkedFlag(safeBizId, false);
     } else if (isOnline) {
-      // Online and parent company doc does not exist on server: do not auto-create company doc
       return {
         success: false,
         details: 'Skipped automatic company creation: company documents can only be created during intentional registration.',
       };
     }
-    // Note: When offline (!isOnline) and existingSnap cache missed, we still proceed below to queue
-    // subcollection writes (products, store_products, orders, ledgers) into Firestore's offline cache!
   } catch (err: any) {
     if (isNetworkOrOfflineAuthError(err)) {
       lastAuthNetworkFailureAt = Date.now();
@@ -2661,39 +2740,42 @@ export async function backupToCloud(
     }
   }
 
-  // 1C. Publish decoupled memberships & zero-plaintext credential directory entries for this business
+  // 1C. Publish decoupled memberships & zero-plaintext credential directory entries concurrently
   const memRowsRes = runSql(
     `SELECT * FROM business_memberships WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Read business_memberships',
     true
   );
   const memRows = memRowsRes.success && Array.isArray(memRowsRes.data) ? memRowsRes.data : [];
-  for (const mem of memRows) {
-    let parsedBranches: string[] = [];
-    try {
-      const bParsed = typeof mem.accessible_branches === 'string'
-        ? JSON.parse(mem.accessible_branches)
-        : mem.accessible_branches;
-      if (Array.isArray(bParsed)) parsedBranches = bParsed;
-    } catch {}
-    await publishCredentialMembershipToCloud({
-      businessId: safeBizId,
-      businessName: cleanName,
-      membershipId: String(mem.id || ''),
-      userId: String(mem.user_id || ''),
-      email: String(mem.email || ''),
-      fullName: String(mem.full_name || mem.email || 'Member'),
-      role: (mem.role === 'owner' || mem.role === 'manager' ? mem.role : 'sales'),
-      password: String(mem.password || ''),
-      credentialHash: String(mem.credential_hash || ''),
-      storeId: String(mem.store_id || primaryStoreId),
-      accessibleBranches: parsedBranches,
-      permissionsJson: String(mem.permissions_json || '{}'),
-      status: String(mem.status || 'ACTIVE').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
-    });
-  }
+  await Promise.all(
+    memRows.map(async (mem) => {
+      let parsedBranches: string[] = [];
+      try {
+        const bParsed =
+          typeof mem.accessible_branches === 'string'
+            ? JSON.parse(mem.accessible_branches)
+            : mem.accessible_branches;
+        if (Array.isArray(bParsed)) parsedBranches = bParsed;
+      } catch {}
+      await publishCredentialMembershipToCloud({
+        businessId: safeBizId,
+        businessName: cleanName,
+        membershipId: String(mem.id || ''),
+        userId: String(mem.user_id || ''),
+        email: String(mem.email || ''),
+        fullName: String(mem.full_name || mem.email || 'Member'),
+        role: mem.role === 'owner' || mem.role === 'manager' ? mem.role : 'sales',
+        password: String(mem.password || ''),
+        credentialHash: String(mem.credential_hash || ''),
+        storeId: String(mem.store_id || primaryStoreId),
+        accessibleBranches: parsedBranches,
+        permissionsJson: String(mem.permissions_json || '{}'),
+        status: String(mem.status || 'ACTIVE').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+      }).catch(() => {});
+    })
+  );
 
-  // Preload existing remote subcollection ownerUid maps so co-owners / migrated owners preserve immutable ownerUid on updates
+  // Preload existing remote subcollection ownerUid maps IN PARALLEL so co-owners preserve immutable ownerUid on updates
   const fetchExistingOwnerMap = async (subcol: string): Promise<Map<string, { ref: any; ownerUid: string }>> => {
     const map = new Map<string, { ref: any; ownerUid: string }>();
     if (!isOnline || isFirestoreNetworkDisabled) return map;
@@ -2708,6 +2790,36 @@ export async function backupToCloud(
     return map;
   };
 
+  const [
+    existingStoresMap,
+    existingProductsMap,
+    existingSpMap,
+    existingCustMap,
+    existingOrdersMap,
+    existingItemsMap,
+    existingLedgersMap,
+  ] = await Promise.all([
+    fetchExistingOwnerMap('stores'),
+    fetchExistingOwnerMap('products'),
+    fetchExistingOwnerMap('store_products'),
+    fetchExistingOwnerMap('customers'),
+    fetchExistingOwnerMap('orders'),
+    fetchExistingOwnerMap('order_items'),
+    fetchExistingOwnerMap('ledgers'),
+  ]);
+
+  // Helper to run Firestore writes in fast parallel chunks of 15
+  const executeBatchWrites = async <T>(
+    items: T[],
+    writer: (item: T) => Promise<void>
+  ): Promise<void> => {
+    const CHUNK_SIZE = 15;
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      await Promise.all(chunk.map((item) => writer(item)));
+    }
+  };
+
   let totalStoresSynced = 0;
   let totalProductsSynced = 0;
   let totalStoreProductsSynced = 0;
@@ -2717,7 +2829,6 @@ export async function backupToCloud(
   let totalLedgersSynced = 0;
 
   // 2. Fetch and backup Store outlets strictly scoped to this business_id
-  const existingStoresMap = await fetchExistingOwnerMap('stores');
   const storesRes = runSql(
     `SELECT * FROM stores WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local stores',
@@ -2725,7 +2836,7 @@ export async function backupToCloud(
   );
   const storeRows = storesRes.success && Array.isArray(storesRes.data) ? storesRes.data : [];
   const activeStoreDocIds = new Set<string>();
-  for (const store of storeRows) {
+  await executeBatchWrites(storeRows, async (store) => {
     const safeStoreId = sanitizeIdForFirestore(store.id, 'store');
     activeStoreDocIds.add(safeStoreId);
     const storePath = `businesses/${safeBizId}/stores/${safeStoreId}`;
@@ -2760,17 +2871,16 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, storePath);
       }
     }
-  }
+  });
   if (isOnline && !isFirestoreNetworkDisabled && activeStoreDocIds.size > 0) {
-    for (const [remoteId, entry] of existingStoresMap.entries()) {
-      if (!activeStoreDocIds.has(remoteId)) {
-        await deleteDoc(entry.ref).catch(() => {});
-      }
-    }
+    await Promise.all(
+      Array.from(existingStoresMap.entries())
+        .filter(([remoteId]) => !activeStoreDocIds.has(remoteId))
+        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
+    );
   }
 
   // 3. Fetch and backup Products strictly scoped to this business_id
-  const existingProductsMap = await fetchExistingOwnerMap('products');
   const productsRes = runSql(
     `SELECT * FROM products WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local products',
@@ -2778,7 +2888,7 @@ export async function backupToCloud(
   );
   const productRows = productsRes.success && Array.isArray(productsRes.data) ? productsRes.data : [];
   const activeProductDocIds = new Set<string>();
-  for (const prod of productRows) {
+  await executeBatchWrites(productRows, async (prod) => {
     const prodIdNum = parseInt(prod.id as any, 10) || 1;
     const prodDocId = sanitizeIdForFirestore(prodIdNum, 'prod');
     activeProductDocIds.add(prodDocId);
@@ -2820,17 +2930,16 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, prodPath);
       }
     }
-  }
+  });
   if (isOnline && !isFirestoreNetworkDisabled && activeProductDocIds.size > 0) {
-    for (const [remoteId, entry] of existingProductsMap.entries()) {
-      if (!activeProductDocIds.has(remoteId)) {
-        await deleteDoc(entry.ref).catch(() => {});
-      }
-    }
+    await Promise.all(
+      Array.from(existingProductsMap.entries())
+        .filter(([remoteId]) => !activeProductDocIds.has(remoteId))
+        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
+    );
   }
 
   // 3B. Fetch and backup all Per-Branch Stocks (store_products) strictly scoped to this business_id
-  const existingSpMap = await fetchExistingOwnerMap('store_products');
   const storeProductsRes = runSql(
     `SELECT * FROM store_products WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local branch stocks',
@@ -2839,7 +2948,7 @@ export async function backupToCloud(
   const storeProductRows =
     storeProductsRes.success && Array.isArray(storeProductsRes.data) ? storeProductsRes.data : [];
   const activeSpDocIds = new Set<string>();
-  for (const sp of storeProductRows) {
+  await executeBatchWrites(storeProductRows, async (sp) => {
     const prodIdNum = parseInt(sp.product_id as any, 10) || 0;
     const spStoreId = sanitizeIdForFirestore(sp.store_id || storeRows[0]?.id || primaryStoreId, 'store');
     const spDocId = sanitizeIdForFirestore(sp.id || `sp_${prodIdNum}_${spStoreId}`, 'sp');
@@ -2872,17 +2981,16 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, spPath);
       }
     }
-  }
+  });
   if (isOnline && !isFirestoreNetworkDisabled && activeSpDocIds.size > 0) {
-    for (const [remoteId, entry] of existingSpMap.entries()) {
-      if (!activeSpDocIds.has(remoteId)) {
-        await deleteDoc(entry.ref).catch(() => {});
-      }
-    }
+    await Promise.all(
+      Array.from(existingSpMap.entries())
+        .filter(([remoteId]) => !activeSpDocIds.has(remoteId))
+        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
+    );
   }
 
   // 4. Fetch and backup Clients strictly scoped to this business_id
-  const existingCustMap = await fetchExistingOwnerMap('customers');
   const customersRes = runSql(
     `SELECT * FROM customers WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local customers',
@@ -2890,7 +2998,7 @@ export async function backupToCloud(
   );
   const customerRows = customersRes.success && Array.isArray(customersRes.data) ? customersRes.data : [];
   const activeCustomerDocIds = new Set<string>();
-  for (const cust of customerRows) {
+  await executeBatchWrites(customerRows, async (cust) => {
     const custIdNum = parseInt(cust.id as any, 10) || 1;
     const custDocId = sanitizeIdForFirestore(custIdNum, 'cust');
     activeCustomerDocIds.add(custDocId);
@@ -2926,17 +3034,16 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, custPath);
       }
     }
-  }
+  });
   if (isOnline && !isFirestoreNetworkDisabled && activeCustomerDocIds.size > 0) {
-    for (const [remoteId, entry] of existingCustMap.entries()) {
-      if (!activeCustomerDocIds.has(remoteId)) {
-        await deleteDoc(entry.ref).catch(() => {});
-      }
-    }
+    await Promise.all(
+      Array.from(existingCustMap.entries())
+        .filter(([remoteId]) => !activeCustomerDocIds.has(remoteId))
+        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
+    );
   }
 
   // 5. Fetch and backup Orders strictly scoped to this business_id
-  const existingOrdersMap = await fetchExistingOwnerMap('orders');
   const ordersRes = runSql(
     `SELECT * FROM orders WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local orders',
@@ -2944,7 +3051,7 @@ export async function backupToCloud(
   );
   const orderRows = ordersRes.success && Array.isArray(ordersRes.data) ? ordersRes.data : [];
   const orderStoreMap = new Map<string, string>();
-  for (const order of orderRows) {
+  await executeBatchWrites(orderRows, async (order) => {
     const safeOrderId = sanitizeIdForFirestore(order.id, 'ord');
     const orderStoreId = sanitizeIdForFirestore(order.store_id || storeRows[0]?.id || primaryStoreId, 'store');
     orderStoreMap.set(safeOrderId, orderStoreId);
@@ -2981,10 +3088,9 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, orderPath);
       }
     }
-  }
+  });
 
   // 6. Fetch and backup Order Items strictly scoped to this business_id
-  const existingItemsMap = await fetchExistingOwnerMap('order_items');
   const orderItemsRes = runSql(
     `SELECT * FROM order_items WHERE business_id = '${cleanBizId}'`,
     'Cloud Sync: Fetch local order_items',
@@ -2992,7 +3098,7 @@ export async function backupToCloud(
   );
   const orderItemRows =
     orderItemsRes.success && Array.isArray(orderItemsRes.data) ? orderItemsRes.data : [];
-  for (const item of orderItemRows) {
+  await executeBatchWrites(orderItemRows, async (item) => {
     const safeItemId = sanitizeIdForFirestore(item.id, 'item');
     const safeOrderId = sanitizeIdForFirestore(item.orderId, 'ord');
     const itemStoreId = sanitizeIdForFirestore(
@@ -3027,10 +3133,9 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, itemPath);
       }
     }
-  }
+  });
 
   // 7. Fetch and backup ALL remaining operational, inventory, HR & double-entry ledgers strictly scoped to business_id
-  const existingLedgersMap = await fetchExistingOwnerMap('ledgers');
   const dedicatedTables = new Set([
     'businesses',
     'stores',
@@ -3043,7 +3148,7 @@ export async function backupToCloud(
 
   const ledgerMapForStorage: Record<string, any[]> = {};
 
-  for (const tableName of ledgerTablesToSync) {
+  await executeBatchWrites(ledgerTablesToSync, async (tableName) => {
     const tRes = runSql(
       `SELECT * FROM ${tableName} WHERE business_id = '${cleanBizId}'`,
       `Cloud Sync: Read ${tableName}`,
@@ -3061,9 +3166,9 @@ export async function backupToCloud(
     const ledgerPath = `businesses/${safeBizId}/ledgers/${ledgerDocId}`;
     const ledgerOwnerUid = existingLedgersMap.get(ledgerDocId)?.ownerUid || resolvedParentOwnerUid;
 
-    // Never overwrite an existing cloud ledger document with an empty array during background sync
-    if (boundedRecords.length === 0 && existingLedgersMap.has(ledgerDocId) && !options?.allowCreateCompanyDoc) {
-      continue;
+    // Skip network write for empty ledger tables that don't exist remotely yet
+    if (boundedRecords.length === 0 && (!existingLedgersMap.has(ledgerDocId) || !options?.allowCreateCompanyDoc)) {
+      return;
     }
 
     try {
@@ -3092,7 +3197,7 @@ export async function backupToCloud(
         handleFirestoreError(err, OperationType.WRITE, ledgerPath);
       }
     }
-  }
+  });
 
   // 8. When online and server writes succeeded, mark synced records in OfflineSyncEngine as SYNCED
   if (isOnline && !isFirestoreNetworkDisabled && !isSimulatedFirestoreFailureMode()) {
@@ -3124,29 +3229,28 @@ export async function backupToCloud(
     }
   }
 
-  // 9. When online, also upload default archive backups to Firebase Cloud Storage
-  const storageResult =
-    isOnline && !isFirestoreNetworkDisabled
-      ? await backupClientsAndTransactionsToStorage(safeBizId, {
-          business: { ...biz, ...fullBizFields },
-          stores: storeRows,
-          products: productRows,
-          customers: customerRows,
-          laybys: ledgerMapForStorage['laybys'] || [],
-          laybyInstallments: ledgerMapForStorage['layby_installments'] || [],
-          quotations: ledgerMapForStorage['quotations'] || [],
-          orders: orderRows,
-          orderItems: orderItemRows,
-          ledgers: ledgerMapForStorage,
-          settings: settingsObj || normalizedSettingsPayload,
-        })
-      : { storageSynced: false, filesUploaded: [] };
+  // 9. Upload optional archive backups to Firebase Cloud Storage asynchronously in the background
+  // so slow or unprovisioned Storage buckets NEVER delay or fail Firestore synchronisation.
+  if (isOnline && !isFirestoreNetworkDisabled) {
+    void backupClientsAndTransactionsToStorage(safeBizId, {
+      business: { ...biz, ...fullBizFields },
+      stores: storeRows,
+      products: productRows,
+      customers: customerRows,
+      laybys: ledgerMapForStorage['laybys'] || [],
+      laybyInstallments: ledgerMapForStorage['layby_installments'] || [],
+      quotations: ledgerMapForStorage['quotations'] || [],
+      orders: orderRows,
+      orderItems: orderItemRows,
+      ledgers: ledgerMapForStorage,
+      settings: settingsObj || normalizedSettingsPayload,
+    }).catch(() => {});
+  }
 
-  const storageNote = storageResult.storageSynced
-    ? ` + Firebase Storage (${storageResult.filesUploaded.length} archive files)`
-    : !isOnline || isFirestoreNetworkDisabled
-    ? ' (queued offline in Firestore IndexedDB — will auto-sync on reconnect)'
-    : '';
+  const storageNote =
+    !isOnline || isFirestoreNetworkDisabled
+      ? ' (queued offline in Firestore IndexedDB — will auto-sync on reconnect)'
+      : '';
 
   return {
     success: true,
@@ -3789,9 +3893,84 @@ export async function restoreFromCloud(
 // AUTOMATIC BACKGROUND FIREBASE BACKUP ON SALES, CLIENT UPDATES & SYNC EVENTS
 // ============================================================================
 let autoFirebaseBackupTimer: ReturnType<typeof setTimeout> | null = null;
+const inFlightParentBizProvisions = new Map<string, Promise<string>>();
+
+async function ensureParentBusinessDocForSync(safeBizId: string): Promise<string> {
+  const currentUid = auth.currentUser?.uid || '';
+  if (!currentUid || !safeBizId || safeBizId === 'default_biz') return currentUid;
+
+  const cached = verifiedParentBizOwnerCache.get(safeBizId);
+  if (cached && Date.now() - cached.verifiedAt < 300000) {
+    return cached.ownerUid || currentUid;
+  }
+
+  const inFlight = inFlightParentBizProvisions.get(safeBizId);
+  if (inFlight) return inFlight;
+
+  const task = (async (): Promise<string> => {
+    try {
+      const bizRef = doc(db, 'businesses', safeBizId);
+      const snap = await getDoc(bizRef).catch(() => getDocFromCache(bizRef).catch(() => null));
+      if (snap && snap.exists()) {
+        const ownerUid = String(snap.data()?.ownerUid || currentUid);
+        verifiedParentBizOwnerCache.set(safeBizId, { ownerUid, verifiedAt: Date.now() });
+        return ownerUid;
+      }
+
+      if (isCurrentUserAuthorizedBusinessOwner(safeBizId) && !isBusinessCloudMarkedUnlinked(safeBizId)) {
+        const localBizRes = runSql(
+          `SELECT * FROM businesses WHERE id = '${sqlEsc(safeBizId)}'`,
+          'Incremental Sync: Read local business for parent provision',
+          true
+        );
+        const biz =
+          localBizRes.success && Array.isArray(localBizRes.data) && localBizRes.data.length > 0
+            ? localBizRes.data[0]
+            : null;
+        if (biz && biz.id && biz.id !== 'default_biz' && !isBusinessPermanentlyDeleted(biz.id)) {
+          const primaryStoreId = sanitizeIdForFirestore(getActiveStoreId(undefined, safeBizId), 'store');
+          const cleanName = String(biz.name || 'POS Business').slice(0, 200);
+          const cleanOwner = String(biz.owner || auth.currentUser?.displayName || 'Owner').slice(0, 200);
+          const cleanEmail = String(biz.email || auth.currentUser?.email || 'owner@pos.app').slice(0, 200);
+          await setDoc(bizRef, {
+            id: safeBizId,
+            business_id: safeBizId,
+            store_id: sanitizeIdForFirestore(biz.store_id || primaryStoreId, 'store'),
+            name: cleanName,
+            owner: cleanOwner,
+            email: cleanEmail,
+            currency: String(biz.currency || 'K').slice(0, 20),
+            tax_rate: Math.max(0, parseFloat(biz.tax_rate as any) || 0.0),
+            tpin: String(biz.tpin || '').slice(0, 100),
+            billing_address: String(biz.billing_address || '').slice(0, 500),
+            billing_city: String(biz.billing_city || '').slice(0, 200),
+            billing_country: String(biz.billing_country || '').slice(0, 200),
+            billing_phone: String(biz.billing_phone || biz.phone || '').slice(0, 100),
+            billing_email: String(biz.billing_email || cleanEmail).slice(0, 200),
+            admin_role: String(biz.admin_role || 'admin').slice(0, 50),
+            status: 'ACTIVE',
+            flagged_for_fraud: false,
+            plan_tier: 'PAID',
+            subscription_status: 'ACTIVE',
+            ownerUid: currentUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          verifiedParentBizOwnerCache.set(safeBizId, { ownerUid: currentUid, verifiedAt: Date.now() });
+          setBusinessCloudUnlinkedFlag(safeBizId, false);
+        }
+      }
+    } catch {}
+    return currentUid;
+  })().finally(() => {
+    inFlightParentBizProvisions.delete(safeBizId);
+  });
+
+  inFlightParentBizProvisions.set(safeBizId, task);
+  return task;
+}
 
 export function triggerAutoFirebaseBackup(businessId?: string) {
-  if (!auth.currentUser) return;
   if (isHydratingOrRestoringDatabase()) return;
   if (typeof localStorage !== 'undefined' && localStorage.getItem('pos_authenticated_session') !== 'true') return;
   if (autoFirebaseBackupTimer) {
@@ -3799,7 +3978,7 @@ export function triggerAutoFirebaseBackup(businessId?: string) {
   }
   autoFirebaseBackupTimer = setTimeout(async () => {
     try {
-      if (!auth.currentUser || isHydratingOrRestoringDatabase()) return;
+      if (isHydratingOrRestoringDatabase()) return;
       if (typeof localStorage !== 'undefined' && localStorage.getItem('pos_authenticated_session') !== 'true') return;
 
       let targetBizId = String(businessId || '').trim();
@@ -3817,31 +3996,13 @@ export function triggerAutoFirebaseBackup(businessId?: string) {
         return;
       }
 
-      // Verify the company actually exists in the local businesses table before attempting auto-backup
-      const localCheck = runSql(
-        `SELECT id FROM businesses WHERE id = '${sqlEsc(targetBizId)}'`,
-        'Auto Firebase Backup: Verify local business exists',
-        true
-      );
-      if (!localCheck.success || !Array.isArray(localCheck.data) || localCheck.data.length === 0) {
-        return;
-      }
-
-      if (
-        isCurrentUserAuthorizedBusinessOwner(targetBizId) &&
-        !isBusinessCloudMarkedUnlinked(targetBizId)
-      ) {
-        // NEVER allow auto-backup to create a new company document in Firestore
-        await backupToCloud(targetBizId, {
-          silentIfNotOwner: true,
-          allowCreateCompanyDoc: false,
-        });
-      }
+      // Fast incremental queue flush instead of a full 45-table backup on every small edit
+      await ensureAuthenticatedForBusinessSync(targetBizId);
       await processOfflineSyncQueue({ businessId: targetBizId });
     } catch (err) {
-      console.warn('Auto Firebase background backup notice:', err);
+      console.warn('Auto Firebase background sync notice:', err);
     }
-  }, 1800);
+  }, 450);
 }
 
 /**
@@ -3863,13 +4024,85 @@ async function uploadQueuedRecordToCloud(
   const safeBizId = sanitizeIdForFirestore(entry.businessId, 'biz');
   const safeStoreId = sanitizeIdForFirestore(entry.storeId || 'MAIN', 'store');
 
+  if (!auth.currentUser) {
+    await ensureAuthenticatedForBusinessSync(safeBizId);
+  }
+
   if (auth.currentUser && !isBusinessCloudMarkedUnlinked(safeBizId)) {
     const currentUid = auth.currentUser.uid;
     const isOwner = isCurrentUserAuthorizedBusinessOwner(entry.businessId);
+    const parentOwnerUid = await ensureParentBusinessDocForSync(safeBizId);
+    const effectiveOwnerUid = parentOwnerUid || currentUid;
     const p = entry.payload || {};
 
     try {
-      if (entry.tableName === 'products') {
+      if (entry.tableName === 'businesses') {
+        if (isOwner && entry.operation !== 'DELETE') {
+          const bizRef = doc(db, 'businesses', safeBizId);
+          const existingSnap = await getDoc(bizRef).catch(() => null);
+          const cleanName = String(p.name || 'POS Business').slice(0, 200);
+          const cleanOwner = String(p.owner || auth.currentUser.displayName || 'Owner').slice(0, 200);
+          const cleanEmail = String(p.email || auth.currentUser.email || 'owner@pos.app').slice(0, 200);
+          const baseFields = {
+            id: safeBizId,
+            business_id: safeBizId,
+            store_id: sanitizeIdForFirestore(p.store_id || safeStoreId, 'store'),
+            name: cleanName,
+            owner: cleanOwner,
+            email: cleanEmail,
+            currency: String(p.currency || 'K').slice(0, 20),
+            tax_rate: Math.max(0, parseFloat(p.tax_rate as any) || 0.0),
+            tpin: String(p.tpin || '').slice(0, 100),
+            billing_address: String(p.billing_address || '').slice(0, 500),
+            billing_city: String(p.billing_city || '').slice(0, 200),
+            billing_country: String(p.billing_country || '').slice(0, 200),
+            billing_phone: String(p.billing_phone || p.phone || '').slice(0, 100),
+            billing_email: String(p.billing_email || cleanEmail).slice(0, 200),
+            admin_role: String(p.admin_role || 'admin').slice(0, 50),
+          };
+          if (existingSnap && existingSnap.exists()) {
+            const ex = existingSnap.data();
+            await setDoc(bizRef, {
+              ...baseFields,
+              ownerUid: String(ex.ownerUid || effectiveOwnerUid),
+              createdAt: ex.createdAt || serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(bizRef, {
+              ...baseFields,
+              status: 'ACTIVE',
+              flagged_for_fraud: false,
+              plan_tier: 'PAID',
+              subscription_status: 'ACTIVE',
+              ownerUid: currentUid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } else if (entry.tableName === 'stores') {
+        const storeDocId = sanitizeIdForFirestore(entry.recordId || p.id || safeStoreId, 'store');
+        const storeRef = doc(db, 'businesses', safeBizId, 'stores', storeDocId);
+        if (entry.operation === 'DELETE') {
+          if (isOwner) await deleteDoc(storeRef);
+        } else if (isOwner) {
+          await setDoc(storeRef, {
+            id: storeDocId,
+            business_id: safeBizId,
+            store_id: storeDocId,
+            ownerUid: effectiveOwnerUid,
+            name: String(p.name || storeDocId).slice(0, 200),
+            location: String(p.location || 'Main').slice(0, 200),
+            phone: String(p.phone || '').slice(0, 100),
+            email: String(p.email || '').slice(0, 200),
+            allow_discounts: parseInt(p.allow_discounts as any, 10) || 0,
+            allow_refunds: parseInt(p.allow_refunds as any, 10) || 0,
+            allow_laybys: parseInt(p.allow_laybys as any, 10) || 0,
+            require_manager_discount: parseInt(p.require_manager_discount as any, 10) || 0,
+          });
+        }
+      } else if (entry.tableName === 'products') {
         const prodIdNum = parseInt(entry.recordId as any, 10) || parseInt(p.id as any, 10) || 1;
         const prodDocId = sanitizeIdForFirestore(prodIdNum, 'prod');
         const prodRef = doc(db, 'businesses', safeBizId, 'products', prodDocId);
@@ -3880,7 +4113,7 @@ async function uploadQueuedRecordToCloud(
             id: prodIdNum,
             business_id: safeBizId,
             store_id: safeStoreId,
-            ownerUid: currentUid,
+            ownerUid: effectiveOwnerUid,
             name: String(p.name || 'Item').slice(0, 250),
             description: String(p.description || '').slice(0, 4000),
             sku: String(p.sku || `SKU-${prodIdNum}`).slice(0, 100),
@@ -3962,7 +4195,7 @@ async function uploadQueuedRecordToCloud(
             store_id: safeStoreId,
             ownerUid: currentUid,
             name: String(p.name || 'Client').slice(0, 200),
-            phone: String(p.phone || '').slice(0, 100),
+            phone: String(p.phone || '').slice(0, 50),
             email: String(p.email || '').slice(0, 200),
             loyalPoints: Math.max(0, parseInt(p.loyalPoints as any, 10) || 0),
             tpin: String(p.tpin || '').slice(0, 100),
@@ -3970,6 +4203,31 @@ async function uploadQueuedRecordToCloud(
             tax_band: String(p.tax_band || 'A - Standard Rate (16%)').slice(0, 100),
           });
         }
+      } else if (isOwner) {
+        // Operational / HR / Inventory / Expense / Supplier / Payroll ledger table
+        const tableName = entry.tableName;
+        const tRes = runSql(
+          `SELECT * FROM ${tableName} WHERE business_id = '${sqlEsc(entry.businessId)}'`,
+          `Incremental Sync: Read ${tableName}`,
+          true
+        );
+        const rawRows = (tRes.success && Array.isArray(tRes.data) ? tRes.data : []).map((r: any) => ({
+          ...r,
+          business_id: safeBizId,
+          store_id: String(r?.store_id || safeStoreId),
+        }));
+        const boundedRecords = rawRows.slice(-500).map(sanitizeRecordMap);
+        const ledgerDocId = sanitizeIdForFirestore(tableName, 'ledger');
+        await setDoc(doc(db, 'businesses', safeBizId, 'ledgers', ledgerDocId), {
+          id: ledgerDocId,
+          business_id: safeBizId,
+          store_id: safeStoreId,
+          ownerUid: effectiveOwnerUid,
+          ledger_type: tableName,
+          record_count: boundedRecords.length,
+          records: boundedRecords,
+          updatedAt: serverTimestamp(),
+        });
       }
     } catch (err: any) {
       if (isNetworkOrOfflineAuthError(err)) {
@@ -3996,12 +4254,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pos_data_updated', () => {
     if (!isHydratingOrRestoringDatabase()) {
       triggerAutoFirebaseBackup();
-      void processOfflineSyncQueue();
     }
   });
   window.addEventListener('online', () => {
     lastAuthNetworkFailureAt = 0;
-    void ensureFirestoreOnlineIfReachable().then((online) => {
+    void ensureFirestoreOnlineIfReachable({ forceResetCooldown: true }).then((online) => {
       if (online) {
         void flushPendingFinalizedTxMirrors();
         void processOfflineSyncQueue({ forceRetryFailed: true });

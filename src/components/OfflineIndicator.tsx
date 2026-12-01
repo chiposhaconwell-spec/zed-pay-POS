@@ -19,7 +19,12 @@ import {
   listLocalBackups,
   type SyncDashboardState,
 } from '../services/offlineSyncEngine';
-import { triggerAutoFirebaseBackup } from '../firebase';
+import {
+  triggerAutoFirebaseBackup,
+  ensureFirestoreOnlineIfReachable,
+  ensureAuthenticatedForBusinessSync,
+  backupToCloud,
+} from '../firebase';
 import { pushDatabaseToServer, getActiveBusinessId } from '../db';
 
 export const OfflineIndicator: React.FC = () => {
@@ -64,14 +69,29 @@ export const OfflineIndicator: React.FC = () => {
     if (!silent) setStatusNotice('Synchronising pending records with Cloud Firestore & Cloud SQL...');
     try {
       const bizId = getActiveBusinessId();
-      triggerAutoFirebaseBackup(bizId || undefined);
-      const queueRes = await processOfflineSyncQueue({
-        businessId: bizId || undefined,
-        forceRetryFailed: true,
-      });
-      if (bizId) {
-        await pushDatabaseToServer(bizId).catch(() => {});
+      await ensureFirestoreOnlineIfReachable({ forceResetCooldown: true });
+      await ensureAuthenticatedForBusinessSync(bizId || undefined);
+
+      const [queueSettled] = await Promise.allSettled([
+        processOfflineSyncQueue({
+          businessId: bizId || undefined,
+          forceRetryFailed: true,
+        }),
+        bizId ? pushDatabaseToServer(bizId) : Promise.resolve({ success: true }),
+      ]);
+
+      const queueRes =
+        queueSettled.status === 'fulfilled'
+          ? queueSettled.value
+          : { processed: 0, synced: 0, failed: 0, remainingPending: syncState.pendingCount };
+
+      // If no pending queue items remain or if a manual retry was clicked, ensure parent business & core docs are backed up
+      if (!silent && bizId && queueRes.remainingPending === 0) {
+        void backupToCloud(bizId, { silentIfNotOwner: true, allowCreateCompanyDoc: true }).catch(() => {});
+      } else {
+        triggerAutoFirebaseBackup(bizId || undefined);
       }
+
       setSyncState(getSyncDashboardState(bizId || undefined));
       if (!silent) {
         if (queueRes.remainingPending === 0) {

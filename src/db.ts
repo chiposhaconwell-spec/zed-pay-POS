@@ -99,7 +99,7 @@ const PERMANENT_USER_COMPANY_MAP_KEY = 'pos_user_permanent_company_map_v1';
 let hydrationGuardDepth = 0;
 
 export function isHydratingOrRestoringDatabase(): boolean {
-  return hydrationGuardDepth > 0 || isDbInitializing;
+  return hydrationGuardDepth > 0 || isDbInitializing || isAccountingSyncRunning;
 }
 
 export async function runWithHydrationGuard<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -5579,17 +5579,25 @@ export async function pushDatabaseToServer(explicitBusinessId?: string): Promise
       } catch {}
     }
 
-    const res = await fetch('/api/sync/push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        businessId: bizId,
-        businessName: bizName,
-        ownerEmail,
-        tables,
-        settings: settingsObj,
-      }),
-    });
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), 5000);
+    let res: Response;
+    try {
+      res = await fetch('/api/sync/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          businessId: bizId,
+          businessName: bizName,
+          ownerEmail,
+          tables,
+          settings: settingsObj,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timerId);
+    }
 
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -5618,7 +5626,10 @@ export async function pushDatabaseToServer(explicitBusinessId?: string): Promise
   } catch (err: any) {
     return {
       success: false,
-      details: err?.message || 'Failed to push database state to Cloud SQL server.',
+      details:
+        err?.name === 'AbortError'
+          ? 'Cloud SQL push timed out after 5s; local IndexedDB & Firestore state remain safe.'
+          : err?.message || 'Failed to push database state to Cloud SQL server.',
     };
   } finally {
     activeCloudPushPromise = null;

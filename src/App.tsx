@@ -55,6 +55,8 @@ import {
   syncStaffAndMembershipsToCloud,
   googleSignOut,
   checkBusinessCloudModerationStatus,
+  ensureFirestoreOnlineIfReachable,
+  ensureAuthenticatedForBusinessSync,
 } from './firebase';
 import { StoreSettings, ActiveTab } from './types';
 import {
@@ -862,18 +864,21 @@ export default function App() {
     setLastHeaderSyncMsg('Syncing...');
     try {
       const targetBizId = activeBusiness?.id || undefined;
+      await ensureFirestoreOnlineIfReachable({ forceResetCooldown: true });
+      await ensureAuthenticatedForBusinessSync(targetBizId);
+
       if (targetBizId) {
-        let fbSuccess = false;
-        if (auth.currentUser) {
-          try {
-            const fbRes = await backupToCloud(targetBizId, { silentIfNotOwner: true, allowCreateCompanyDoc: false });
-            fbSuccess = fbRes.success;
-          } catch (fbErr) {
-            console.warn('Header Firebase backup notice:', fbErr);
-          }
-        }
-        const pushRes = await pushDatabaseToServer(targetBizId).catch(() => ({ success: false }));
-        if (fbSuccess || pushRes.success) {
+        const [queueRes, fbRes, pushRes] = await Promise.allSettled([
+          processOfflineSyncQueue({ businessId: targetBizId, forceRetryFailed: true }),
+          backupToCloud(targetBizId, { silentIfNotOwner: true, allowCreateCompanyDoc: true }),
+          pushDatabaseToServer(targetBizId),
+        ]);
+        const queueOk =
+          queueRes.status === 'fulfilled' && queueRes.value.remainingPending === 0;
+        const fbSuccess = fbRes.status === 'fulfilled' && fbRes.value.success;
+        const pushSuccess = pushRes.status === 'fulfilled' && pushRes.value.success;
+
+        if (queueOk || fbSuccess || pushSuccess) {
           setLastHeaderSyncMsg('Synced');
         } else {
           setLastHeaderSyncMsg('Sync Retry');
