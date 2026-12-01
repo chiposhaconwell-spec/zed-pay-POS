@@ -4203,26 +4203,55 @@ async function uploadQueuedRecordToCloud(
             tax_band: String(p.tax_band || 'A - Standard Rate (16%)').slice(0, 100),
           });
         }
-      } else if (isOwner) {
-        // Operational / HR / Inventory / Expense / Supplier / Payroll ledger table
+      } else {
+        // Operational / HR / Inventory / Expense / Supplier / Payroll / Audit Trail ledger table
         const tableName = entry.tableName;
         const tRes = runSql(
           `SELECT * FROM ${tableName} WHERE business_id = '${sqlEsc(entry.businessId)}'`,
           `Incremental Sync: Read ${tableName}`,
           true
         );
-        const rawRows = (tRes.success && Array.isArray(tRes.data) ? tRes.data : []).map((r: any) => ({
+        const localRows = (tRes.success && Array.isArray(tRes.data) ? tRes.data : []).map((r: any) => ({
           ...r,
           business_id: safeBizId,
           store_id: String(r?.store_id || safeStoreId),
         }));
-        const boundedRecords = rawRows.slice(-500).map(sanitizeRecordMap);
         const ledgerDocId = sanitizeIdForFirestore(tableName, 'ledger');
-        await setDoc(doc(db, 'businesses', safeBizId, 'ledgers', ledgerDocId), {
+        const ledgerRef = doc(db, 'businesses', safeBizId, 'ledgers', ledgerDocId);
+        const existingSnap = await getDoc(ledgerRef).catch(() => getDocFromCache(ledgerRef).catch(() => null));
+        const resolvedLedgerOwnerUid =
+          existingSnap && existingSnap.exists()
+            ? String(existingSnap.data()?.ownerUid || effectiveOwnerUid)
+            : effectiveOwnerUid;
+
+        let mergedRows = localRows;
+        if (
+          existingSnap &&
+          existingSnap.exists() &&
+          Array.isArray(existingSnap.data()?.records) &&
+          (tableName === 'audit_logs' || tableName === 'transactions') &&
+          entry.operation !== 'DELETE'
+        ) {
+          const byId = new Map<string, any>();
+          for (const rem of existingSnap.data()!.records) {
+            if (rem && rem.id !== undefined) {
+              byId.set(String(rem.id), rem);
+            }
+          }
+          for (const loc of localRows) {
+            if (loc && loc.id !== undefined) {
+              byId.set(String(loc.id), loc);
+            }
+          }
+          mergedRows = Array.from(byId.values());
+        }
+
+        const boundedRecords = mergedRows.slice(-500).map(sanitizeRecordMap);
+        await setDoc(ledgerRef, {
           id: ledgerDocId,
           business_id: safeBizId,
           store_id: safeStoreId,
-          ownerUid: effectiveOwnerUid,
+          ownerUid: resolvedLedgerOwnerUid,
           ledger_type: tableName,
           record_count: boundedRecords.length,
           records: boundedRecords,

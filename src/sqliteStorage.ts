@@ -31,6 +31,8 @@ export const SQLITE_CACHE_TABLES = [
   'customers',
   'payment_methods',
   'suppliers',
+  'staff',
+  'audit_logs',
 ] as const;
 
 export const SQLITE_RECEIPT_TABLES = [
@@ -47,14 +49,49 @@ export const SQLITE_SCOPED_TABLES: string[] = [
 ];
 
 export const ALL_TABLE_NAMES: string[] = [
-  'products', 'customers', 'orders', 'order_items', 'accounts', 'transactions', 'ledger_entries',
-  'loans', 'loan_repayments', 'payment_webhooks', 'expenses', 'staff', 'shifts', 'shift_logs',
-  'cash_ups', 'stores', 'store_products', 'stock_transfers', 'audit_logs', 'fixed_assets',
-  'shareholders', 'equity_logs', 'laybys', 'layby_installments', 'payroll_entries', 'payment_methods',
-  'businesses', 'stock_takes', 'staff_messages', 'staff_tasks', 'shift_schedules',
-  'leave_requests', 'salary_advances', 'staff_attendance', 'employee_warnings',
-  'performance_reviews', 'staff_documents', 'staff_loans', 'staff_loan_repayments',
-  'zra_invoices', 'zra_sync_queue', 'suppliers', 'purchase_orders', 'purchase_order_items',
+  'users',
+  'business_memberships',
+  'businesses',
+  'stores',
+  'products',
+  'customers',
+  'orders',
+  'order_items',
+  'accounts',
+  'transactions',
+  'ledger_entries',
+  'laybys',
+  'layby_installments',
+  'time_attendance',
+  'payroll_entries',
+  'business_tasks',
+  'workspace_notes',
+  'staff',
+  'store_products',
+  'stock_transfers',
+  'cash_ups',
+  'quotations',
+  'loans',
+  'loan_amortization_schedule',
+  'automated_deduction_logs',
+  'stock_takes',
+  'stock_take_items',
+  'expenses',
+  'purchases_transit',
+  'transit_purchases',
+  'suppliers',
+  'money_transfers',
+  'assets',
+  'equity',
+  'double_entry_journal',
+  'audit_logs',
+  'receipt_refund_ledger',
+  'cash_flow_ledger',
+  'payment_method_ledger',
+  'financial_statements_ledger',
+  'payment_methods',
+  'zra_invoices',
+  'zra_sync_queue',
   'local_receipts',
 ];
 
@@ -263,6 +300,33 @@ CREATE TABLE IF NOT EXISTS local_receipts (
   mirror_status TEXT DEFAULT 'PENDING',
   created_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS staff (
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  first_name TEXT,
+  surname TEXT,
+  role TEXT,
+  hourly_rate REAL,
+  pin TEXT,
+  email TEXT,
+  password TEXT,
+  phone TEXT,
+  store_id TEXT,
+  business_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id TEXT PRIMARY KEY,
+  module TEXT,
+  action TEXT,
+  details TEXT,
+  amount REAL,
+  store_id TEXT,
+  performed_by TEXT,
+  created_at TEXT,
+  business_id TEXT
+);
 `;
 
 function filterToSqliteScope(rawTables: Record<string, any[]>): Record<string, any[]> {
@@ -358,11 +422,13 @@ function setupLifecycleListeners() {
 }
 
 let pendingFlushData: Record<string, any[]> | null = null;
+let pendingFullTablesData: Record<string, any[]> | null = null;
 let flushTimeout: any = null;
 
 export function registerPendingSync(tablesData: Record<string, any[]>) {
   // Immediately persist full tables to durable IndexedDB (no 5MB quota truncation!)
   void saveTableSnapshotsToIndexedDB(tablesData || {});
+  pendingFullTablesData = tablesData || {};
   pendingFlushData = filterToSqliteScope(tablesData || {});
   if (flushTimeout) clearTimeout(flushTimeout);
   flushTimeout = setTimeout(() => {
@@ -379,18 +445,20 @@ export function triggerImmediateFlush() {
 }
 
 /**
- * Asynchronously flushes ONLY the on-device cache & receipt tables to SQLite + local device cache file.
+ * Asynchronously flushes the on-device cache & receipt tables to SQLite + full workspace snapshot to local device cache file.
  */
 async function executePersistentFlush() {
-  if (!pendingFlushData) return;
-  const data = pendingFlushData;
+  if (!pendingFlushData && !pendingFullTablesData) return;
+  const data = pendingFlushData || {};
+  const fullData = pendingFullTablesData || data;
   pendingFlushData = null;
+  pendingFullTablesData = null;
 
-  void saveTableSnapshotsToIndexedDB(data);
+  void saveTableSnapshotsToIndexedDB(fullData);
 
-  // 1. Filesystem on-device cache file (Android Directory.Data)
+  // 1. Filesystem on-device cache file (Android Directory.Data) — store full workspace tables including audit_logs & staff
   try {
-    const jsonString = JSON.stringify(data);
+    const jsonString = JSON.stringify(fullData);
     await Filesystem.writeFile({
       path: CACHE_FILENAME,
       data: jsonString,

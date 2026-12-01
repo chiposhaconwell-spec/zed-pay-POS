@@ -1531,7 +1531,7 @@ function isLegacyPreseededSnapshot(recovered: Record<string, any[]>): boolean {
   const hasDefaultBiz = biz.some((b: any) => b?.id === 'default_biz' || b?.email === 'owner@pos.zm');
   const hasOnlyDefaultBiz =
     biz.length === 1 &&
-    (biz[0]?.id === 'default_biz' || biz[0]?.email === 'owner@pos.zm' || biz[0]?.owner === 'Chiposha Conwell');
+    (biz[0]?.id === 'default_biz' || biz[0]?.email === 'owner@pos.zm');
   const hasLegacySeedSkus = prods.some((p: any) =>
     ['COF-001', 'COF-002', 'APP-01', 'GRO-01'].includes(String(p?.sku || ''))
   );
@@ -1721,7 +1721,6 @@ function scrubLegacyPreseededRows(recovered: Record<string, any[]>): Record<stri
     'brian banda',
     'alice@pos.zm',
     'brian@pos.zm',
-    'chiposha conwell',
     'owner@pos.zm',
     'jane carter',
     'marcus brody',
@@ -1729,6 +1728,7 @@ function scrubLegacyPreseededRows(recovered: Record<string, any[]>): Record<stri
   if (Array.isArray(cleaned['audit_logs'])) {
     cleaned['audit_logs'] = cleaned['audit_logs'].filter(
       (a: any) =>
+        a?.business_id !== 'default_biz' &&
         String(a?.id || '') !== 'AUDIT_1792321282567_rn0mx' &&
         !String(a?.details || '').includes('LBY-8082') &&
         !legacyStoreIds.has(String(a?.store_id || '').toLowerCase()) &&
@@ -1741,6 +1741,7 @@ function scrubLegacyPreseededRows(recovered: Record<string, any[]>): Record<stri
       const provRef = String(tx?.provider_reference || '');
       const terminal = String(tx?.pos_terminal_id || '').toLowerCase();
       const perf = String(tx?.performed_by || '').trim().toLowerCase();
+      if (tx?.business_id === 'default_biz') return false;
       if (legacyTxIds.has(id)) return false;
       if (legacyOperators.has(perf)) return false;
       if (String(tx?.narration || '').includes('LBY-8082')) return false;
@@ -3305,11 +3306,37 @@ export function logEmployeeAudit(
     const id = `AUDIT_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const nowStr = new Date().toISOString();
     const activeBizId = getActiveBusinessId();
+    let profileOwner = '';
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const rawProfile = localStorage.getItem('active_business_profile');
+        if (rawProfile) {
+          const parsed = JSON.parse(rawProfile);
+          profileOwner = String(parsed?.owner || parsed?.email || '').trim();
+        }
+      } catch {}
+    }
+    if (!profileOwner && activeBizId) {
+      try {
+        const bRes = runSql(
+          `SELECT owner, email FROM businesses WHERE id = '${sqlEsc(activeBizId)}'`,
+          'Audit Trail: Resolve business owner fallback',
+          true
+        );
+        if (bRes.success && Array.isArray(bRes.data) && bRes.data[0]) {
+          profileOwner = String(bRes.data[0].owner || bRes.data[0].email || '').trim();
+        }
+      } catch {}
+    }
+
     const sessionUser =
       (typeof localStorage !== 'undefined' &&
-        (localStorage.getItem('logged_in_user_name') || localStorage.getItem('logged_in_user_email'))) ||
+        (localStorage.getItem('logged_in_user_name') ||
+          localStorage.getItem('quick_salesperson_name') ||
+          localStorage.getItem('logged_in_user_email'))) ||
+      profileOwner ||
       '';
-    const genericRoles = new Set(['owner', 'manager', 'sales', 'finance admin', 'staff operator', 'admin', 'system']);
+    const genericRoles = new Set(['owner', 'manager', 'sales', 'finance admin', 'staff operator', 'admin', 'system', 'cashier', 'default cashier']);
     const rawPerformed = (performedBy || '').trim();
     const user =
       !rawPerformed || genericRoles.has(rawPerformed.toLowerCase())
@@ -3333,6 +3360,9 @@ export function logEmployeeAudit(
     `, `Audit Journal Entry: ${action}`);
 
     persistTablesToStorage();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('pos_data_updated'));
+    }
   } catch (err) {
     console.warn('Failed writing employee audit log', err);
   }

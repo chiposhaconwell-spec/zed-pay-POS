@@ -30,19 +30,13 @@ export interface AuditLogItem {
 export default function EmployeeAuditTrail({ settings, activeStore, userRole }: EmployeeAuditTrailProps) {
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
   const [selectedModule, setSelectedModule] = useState<string>('ALL');
-  const [selectedStore, setSelectedStore] = useState<string>(() => activeStore || 'ALL');
+  const [selectedStore, setSelectedStore] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedStaff, setSelectedStaff] = useState<string>('ALL');
   const [staffList, setStaffList] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [storesList, setStoresList] = useState<Array<{ id: string; name: string }>>([]);
-
-  useEffect(() => {
-    if (activeStore) {
-      setSelectedStore(activeStore);
-    }
-  }, [activeStore]);
 
   // Pagination & view preferences
   const [pageSize, setPageSize] = useState<number>(50);
@@ -56,41 +50,110 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
   const [canScrollRight, setCanScrollRight] = useState<boolean>(true);
   const [scrollProgress, setScrollProgress] = useState<number>(0);
 
-  // Fetch audit logs from DB (combining audit_logs table and transactions table as fallbacks)
-  // Strictly restricts visible accounts and staff filter options to real accounts from the `staff` table.
+  // Fetch audit logs from DB (combining audit_logs, transactions, and operational tables as fallbacks)
   const fetchAuditLogs = () => {
     setIsLoading(true);
     try {
       const centralBranches = getCentralBranches();
-      setStoresList(
-        centralBranches.map((s) => ({
-          id: String(s.id),
-          name: String(s.name || s.id),
-        }))
-      );
+      const normalizedBranches = centralBranches.map((s) => ({
+        id: String(s.id),
+        name: String(s.name || s.id),
+      }));
+      setStoresList(normalizedBranches);
 
-      // 0. Load real registered accounts strictly from the `staff` table (excluding any legacy preseeded rows)
+      // Exclude only genuine hardcoded demo seed rows
       const legacyStaffIds = new Set(['staff-101', 'staff-102', 'staff-103']);
       const legacyEmails = new Set(['alice@pos.zm', 'brian@pos.zm', 'owner@pos.zm']);
       const legacyNames = new Set([
         'alice mwansa',
         'brian banda',
-        'chiposha conwell',
         'jane carter',
         'marcus brody',
+      ]);
+      const genericRoleLabels = new Set([
+        'owner',
+        'manager',
+        'sales',
+        'admin',
+        'staff',
+        'user',
         'staff operator',
         'finance admin',
         'system',
+        'cashier',
+        'default cashier',
       ]);
 
       const activeBizId = getActiveBusinessId();
-      const bizWhere = activeBizId ? ` WHERE business_id = '${sqlEsc(activeBizId)}'` : '';
-      const staffRes = runSql(`SELECT * FROM staff${bizWhere} ORDER BY id ASC`, 'Audit Trail: Query registered staff accounts');
-      const staffProfiles: Array<{ displayName: string; matchKeys: Set<string> }> = [];
+      const bizWhere = activeBizId
+        ? ` WHERE (business_id = '${sqlEsc(activeBizId)}' OR business_id IS NULL OR business_id = '') AND business_id != 'default_biz'`
+        : ` WHERE business_id != 'default_biz'`;
+
       const keyToDisplayName = new Map<string, string>();
       const registeredStaffNames: string[] = [];
       const seenDisplayNames = new Set<string>();
+      let primaryOwnerDisplayName = '';
 
+      const registerOperatorIdentity = (displayNameRaw: string, aliases: string[], isOwner: boolean = false) => {
+        const displayName = String(displayNameRaw || '').trim();
+        if (!displayName) return;
+        const lowerDisplay = displayName.toLowerCase();
+        if (legacyNames.has(lowerDisplay) || legacyEmails.has(lowerDisplay)) return;
+        if (genericRoleLabels.has(lowerDisplay)) return;
+
+        if (isOwner && !primaryOwnerDisplayName) {
+          primaryOwnerDisplayName = displayName;
+        }
+
+        [displayName, ...aliases].forEach((k) => {
+          const norm = String(k || '').trim().toLowerCase();
+          if (norm && !genericRoleLabels.has(norm) && !legacyNames.has(norm) && !legacyEmails.has(norm)) {
+            if (!keyToDisplayName.has(norm)) {
+              keyToDisplayName.set(norm, displayName);
+            }
+          }
+        });
+
+        if (!seenDisplayNames.has(lowerDisplay)) {
+          seenDisplayNames.add(lowerDisplay);
+          registeredStaffNames.push(displayName);
+        }
+      };
+
+      // 0A. Load Business Owner from `businesses` table and active session
+      if (activeBizId) {
+        const bizRes = runSql(
+          `SELECT * FROM businesses WHERE id = '${sqlEsc(activeBizId)}'`,
+          'Audit Trail: Query active business owner'
+        );
+        if (bizRes.success && Array.isArray(bizRes.data)) {
+          bizRes.data.forEach((b: any) => {
+            if (b?.id === 'default_biz' || legacyEmails.has(String(b?.email || '').trim().toLowerCase())) return;
+            const ownerName = String(b?.owner || b?.name || '').trim();
+            const ownerEmail = String(b?.email || '').trim();
+            if (ownerName) {
+              registerOperatorIdentity(ownerName, [ownerEmail], true);
+            }
+          });
+        }
+      }
+
+      // 0B. Load decoupled workspace members from `business_memberships` & `users`
+      const memRes = runSql(
+        `SELECT * FROM business_memberships${bizWhere}`,
+        'Audit Trail: Query business_memberships'
+      );
+      if (memRes.success && Array.isArray(memRes.data)) {
+        memRes.data.forEach((m: any) => {
+          const mEmail = String(m?.email || '').trim();
+          const mName = String(m?.full_name || mEmail).trim();
+          const isOwnerRole = String(m?.role || '').toLowerCase() === 'owner';
+          registerOperatorIdentity(mName, [mEmail, String(m?.user_id || ''), String(m?.id || '')], isOwnerRole);
+        });
+      }
+
+      // 0C. Load registered accounts from `staff` table
+      const staffRes = runSql(`SELECT * FROM staff${bizWhere} ORDER BY id ASC`, 'Audit Trail: Query registered staff accounts');
       if (staffRes.success && Array.isArray(staffRes.data)) {
         staffRes.data.forEach((st: any) => {
           const stId = String(st?.id || '').trim();
@@ -103,90 +166,211 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
           if (stBiz === 'default_biz' || legacyStaffIds.has(stId) || legacyEmails.has(stEmail)) return;
           if (legacyNames.has(displayName.toLowerCase())) return;
 
-          const matchKeys = new Set<string>();
-          [
+          const isOwnerRole = String(st?.role || '').toLowerCase() === 'owner';
+          registerOperatorIdentity(
             displayName,
-            combinedFirstLast,
-            String(st?.name || '').trim(),
-            String(st?.first_name || '').trim(),
-            String(st?.email || '').trim(),
-            stId,
-          ].forEach((k) => {
-            const norm = k.trim().toLowerCase();
-            if (norm && !['owner', 'manager', 'sales', 'admin', 'staff', 'user'].includes(norm)) {
-              matchKeys.add(norm);
-              if (!keyToDisplayName.has(norm)) {
-                keyToDisplayName.set(norm, displayName);
-              }
-            }
-          });
-
-          staffProfiles.push({ displayName, matchKeys });
-          if (!seenDisplayNames.has(displayName.toLowerCase())) {
-            seenDisplayNames.add(displayName.toLowerCase());
-            registeredStaffNames.push(displayName);
-          }
+            [
+              combinedFirstLast,
+              String(st?.name || '').trim(),
+              String(st?.first_name || '').trim(),
+              stEmail,
+              stId,
+            ],
+            isOwnerRole
+          );
         });
       }
 
+      // 0D. Also check currently logged-in session user in localStorage
+      if (typeof localStorage !== 'undefined') {
+        const loggedName = String(localStorage.getItem('logged_in_user_name') || '').trim();
+        const loggedEmail = String(localStorage.getItem('logged_in_user_email') || '').trim();
+        const loggedRole = String(localStorage.getItem('logged_in_user_role') || '').trim().toLowerCase();
+        if (loggedName) {
+          registerOperatorIdentity(loggedName, [loggedEmail], loggedRole === 'owner');
+        }
+      }
+
+      const fallbackOperatorName =
+        primaryOwnerDisplayName ||
+        (typeof localStorage !== 'undefined' &&
+          (localStorage.getItem('logged_in_user_name') || localStorage.getItem('logged_in_user_email'))) ||
+        registeredStaffNames[0] ||
+        'Authorized Staff';
+
       const resolveStaffOperator = (rawPerformer: unknown): string | null => {
         const cleaned = String(rawPerformer || '').trim();
-        if (!cleaned) return null;
         const lower = cleaned.toLowerCase();
-        if (legacyNames.has(lower) || legacyEmails.has(lower)) return null;
-        if (keyToDisplayName.has(lower)) {
+        if (lower && (legacyNames.has(lower) || legacyEmails.has(lower))) {
+          return null;
+        }
+        if (lower && keyToDisplayName.has(lower)) {
           return keyToDisplayName.get(lower)!;
         }
-        return null;
+        if (!cleaned || genericRoleLabels.has(lower)) {
+          return String(fallbackOperatorName);
+        }
+        // Preserve any non-legacy staff/operator name directly and ensure it is selectable in the Staff filter
+        if (!seenDisplayNames.has(lower)) {
+          seenDisplayNames.add(lower);
+          registeredStaffNames.push(cleaned);
+        }
+        return cleaned;
       };
 
       // 1. Fetch from audit_logs table scoped by business_id
       const auditRes = runSql(`SELECT * FROM audit_logs${bizWhere} ORDER BY created_at DESC`, 'Audit Trail: Query audit_logs table');
-      let combined: AuditLogItem[] = [];
+      const combined: AuditLogItem[] = [];
+      const existingIds = new Set<string>();
+      const coveredDocRefs = new Set<string>();
+
+      const recordCoveredRefsFromText = (text: string) => {
+        const matches = String(text || '').match(/(?:TXN|INV|ORD|LBY|PO|EXP|PAY|STK)[-_A-Za-z0-9]+/g);
+        if (matches) {
+          matches.forEach((m) => coveredDocRefs.add(m));
+        }
+      };
 
       if (auditRes.success && Array.isArray(auditRes.data)) {
         auditRes.data.forEach((row: any) => {
+          if (!row || String(row.id || '') === 'AUDIT_1792321282567_rn0mx') return;
+          if (String(row.details || '').includes('LBY-8082')) return;
           const resolvedStaff = resolveStaffOperator(row?.performed_by);
           if (!resolvedStaff) return;
+          const itemId = String(row.id || `AUDIT_${combined.length}`);
+          if (existingIds.has(itemId)) return;
+          existingIds.add(itemId);
+          recordCoveredRefsFromText(row.details || '');
           combined.push({
-            ...row,
+            id: itemId,
+            module: String(row.module || 'SALES').toUpperCase(),
+            action: String(row.action || 'System Operation'),
+            details: String(row.details || ''),
+            amount: Number(row.amount || 0),
+            store_id: String(row.store_id || activeStore || normalizedBranches[0]?.id || 'main'),
             performed_by: resolvedStaff,
+            created_at: row.created_at || new Date().toISOString(),
           });
         });
       }
 
-      // 2. Fetch fallback records from transactions table if audit_logs has fewer entries
-      const txBizClause = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
+      // 2. Fetch fallback records from transactions table
+      const txBizClause = activeBizId
+        ? ` AND (business_id = '${sqlEsc(activeBizId)}' OR business_id IS NULL OR business_id = '') AND business_id != 'default_biz'`
+        : ` AND business_id != 'default_biz'`;
       const txRes = runSql(
-        `SELECT * FROM transactions WHERE (pos_terminal_id = 'AUDIT_TRAIL' OR channel IN ('SALES', 'LAYBY', 'PURCHASE', 'EXPENSES', 'STOCK', 'MANUAL_EDIT', 'RECEIVE', 'FINANCE', 'TRANSFER', 'LOAN'))${txBizClause} ORDER BY created_at DESC`, 
+        `SELECT * FROM transactions WHERE (pos_terminal_id = 'AUDIT_TRAIL' OR channel IN ('SALES', 'LAYBY', 'PURCHASE', 'EXPENSES', 'STOCK', 'MANUAL_EDIT', 'RECEIVE', 'FINANCE', 'TRANSFER', 'LOAN', 'PAYROLL'))${txBizClause} ORDER BY created_at DESC`,
         'Audit Trail: Query transactions fallback'
       );
-      
-      if (txRes.success && Array.isArray(txRes.data)) {
-        const existingIds = new Set(combined.map(c => c.id));
-        txRes.data.forEach((tx: any) => {
-          const mappedId = tx.provider_reference || tx.id;
-          if (!existingIds.has(mappedId)) {
-            const resolvedStaff = resolveStaffOperator(tx?.performed_by);
-            if (!resolvedStaff) return;
 
-            let mod = tx.channel || 'SALES';
-            if (mod === 'MANUAL_EDIT' || mod === 'RECEIVE' || mod === 'INVENTORY') mod = 'STOCK';
-            if (mod === 'PURCHASE_TRANSIT' || mod === 'PROCUREMENT') mod = 'PURCHASE';
-            if (mod === 'EXPENSE') mod = 'EXPENSES';
-            if (mod === 'INTER_ACCOUNT') mod = 'TRANSFER';
-            
-            combined.push({
-              id: tx.id,
-              module: mod,
-              action: tx.status === 'SUCCESS' ? `Recorded ${mod} Transaction` : 'Audit Event',
-              details: tx.narration || 'System action executed',
-              amount: Number(tx.amount || 0),
-              store_id: tx.pos_terminal_id?.toLowerCase() || activeStore || '',
-              performed_by: resolvedStaff,
-              created_at: tx.created_at || new Date().toISOString()
-            });
-          }
+      if (txRes.success && Array.isArray(txRes.data)) {
+        txRes.data.forEach((tx: any) => {
+          if (!tx || ['tx-999', 'tx-1000', 'TX_AUDIT_1792321282567_rn0mx'].includes(String(tx.id || ''))) return;
+          if (String(tx.id || '').startsWith('ledger_TXN-8')) return;
+          const mappedId = String(tx.provider_reference || tx.id || '');
+          if (!mappedId || existingIds.has(mappedId) || existingIds.has(String(tx.id || ''))) return;
+
+          const resolvedStaff = resolveStaffOperator(tx?.performed_by);
+          if (!resolvedStaff) return;
+
+          let mod = String(tx.channel || 'SALES').toUpperCase();
+          if (mod === 'MANUAL_EDIT' || mod === 'RECEIVE' || mod === 'INVENTORY') mod = 'STOCK';
+          if (mod === 'PURCHASE_TRANSIT' || mod === 'PROCUREMENT') mod = 'PURCHASE';
+          if (mod === 'EXPENSE') mod = 'EXPENSES';
+          if (mod === 'INTER_ACCOUNT') mod = 'TRANSFER';
+
+          const rawTerm = String(tx.pos_terminal_id || '').trim();
+          const resolvedStoreId =
+            String(tx.store_id || '').trim() ||
+            (rawTerm && rawTerm.toUpperCase() !== 'AUDIT_TRAIL' ? rawTerm : '') ||
+            activeStore ||
+            normalizedBranches[0]?.id ||
+            'main';
+
+          existingIds.add(mappedId);
+          existingIds.add(String(tx.id || ''));
+          recordCoveredRefsFromText(tx.narration || '');
+
+          combined.push({
+            id: String(tx.id || mappedId),
+            module: mod,
+            action: tx.status === 'SUCCESS' ? `Recorded ${mod} Transaction` : 'Audit Event',
+            details: String(tx.narration || 'System action executed'),
+            amount: Number(tx.amount || 0),
+            store_id: resolvedStoreId,
+            performed_by: resolvedStaff,
+            created_at: tx.created_at || new Date().toISOString(),
+          });
+        });
+      }
+
+      // 3. Supplement from synced operational tables (orders, expenses, laybys, payroll_entries)
+      // so cloud-restored workspaces on exported GitHub builds or mobile APKs always show full operational history
+      const legacyOrderIds = new Set([
+        'TXN-8801', 'TXN-8802', 'TXN-8803', 'TXN-8798', 'TXN-8799', 'TXN-8800', 'TXN-8795', 'TXN-8796', 'TXN-8797',
+      ]);
+      const ordersRes = runSql(`SELECT * FROM orders${bizWhere} ORDER BY orderDate DESC`, 'Audit Trail: Orders supplement');
+      if (ordersRes.success && Array.isArray(ordersRes.data)) {
+        ordersRes.data.forEach((o: any) => {
+          const ordId = String(o?.id || '').trim();
+          if (!ordId || legacyOrderIds.has(ordId) || coveredDocRefs.has(ordId) || existingIds.has(`ORD_${ordId}`)) return;
+          const resolvedStaff = resolveStaffOperator(o?.performed_by);
+          if (!resolvedStaff) return;
+          existingIds.add(`ORD_${ordId}`);
+          coveredDocRefs.add(ordId);
+          const isRefund = String(o?.status || '').toLowerCase().includes('refund');
+          combined.push({
+            id: `ORD_${ordId}`,
+            module: 'SALES',
+            action: isRefund ? 'Processed Refund' : 'Completed POS Sale',
+            details: `Invoice #${ordId}, Payment: ${o.paymentMethod || 'CASH'}, Status: ${o.status || 'Completed'}`,
+            amount: Number(o.total || 0),
+            store_id: String(o.store_id || activeStore || normalizedBranches[0]?.id || 'main'),
+            performed_by: resolvedStaff,
+            created_at: o.orderDate || new Date().toISOString(),
+          });
+        });
+      }
+
+      const expRes = runSql(`SELECT * FROM expenses${bizWhere} ORDER BY date DESC`, 'Audit Trail: Expenses supplement');
+      if (expRes.success && Array.isArray(expRes.data)) {
+        expRes.data.forEach((ex: any) => {
+          const exId = String(ex?.id || '').trim();
+          if (!exId || coveredDocRefs.has(exId) || existingIds.has(`EXP_${exId}`)) return;
+          const resolvedStaff = resolveStaffOperator(ex?.performed_by || ex?.approved_by);
+          if (!resolvedStaff) return;
+          existingIds.add(`EXP_${exId}`);
+          combined.push({
+            id: `EXP_${exId}`,
+            module: 'EXPENSES',
+            action: 'Recorded Operating Expense',
+            details: `Category: ${ex.category || 'General'}, Notes: ${ex.description || ex.notes || 'Store Expense'}`,
+            amount: Number(ex.amount || 0),
+            store_id: String(ex.store_id || activeStore || normalizedBranches[0]?.id || 'main'),
+            performed_by: resolvedStaff,
+            created_at: ex.created_at || ex.date || new Date().toISOString(),
+          });
+        });
+      }
+
+      const laybyRes = runSql(`SELECT * FROM laybys${bizWhere} ORDER BY created_at DESC`, 'Audit Trail: Laybys supplement');
+      if (laybyRes.success && Array.isArray(laybyRes.data)) {
+        laybyRes.data.forEach((lb: any) => {
+          const lbId = String(lb?.id || '').trim();
+          if (!lbId || ['layby-1004', 'LBY-8082'].includes(lbId) || coveredDocRefs.has(lbId) || existingIds.has(`LBY_${lbId}`)) return;
+          const resolvedStaff = resolveStaffOperator(lb?.performed_by || lb?.created_by);
+          if (!resolvedStaff) return;
+          existingIds.add(`LBY_${lbId}`);
+          combined.push({
+            id: `LBY_${lbId}`,
+            module: 'LAYBY',
+            action: 'Created Layby Contract',
+            details: `Contract #${lbId} for ${lb.customer_name || 'Client'}, Total: ${settings.currency}${Number(lb.total_amount || 0).toFixed(2)}, Paid: ${settings.currency}${Number(lb.amount_paid || 0).toFixed(2)}`,
+            amount: Number(lb.amount_paid || lb.total_amount || 0),
+            store_id: String(lb.store_id || activeStore || normalizedBranches[0]?.id || 'main'),
+            performed_by: resolvedStaff,
+            created_at: lb.created_at || new Date().toISOString(),
+          });
         });
       }
 
@@ -194,9 +378,9 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
       combined.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
       setLogs(combined);
 
-      // Populate staff dropdown strictly from registered `staff` table accounts
+      // Populate staff dropdown from all discovered valid operators
       registeredStaffNames.sort((a, b) => a.localeCompare(b));
-      setStaffList(registeredStaffNames);
+      setStaffList([...registeredStaffNames]);
     } catch (err) {
       console.warn('Failed fetching audit logs', err);
     } finally {
@@ -213,14 +397,18 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
 
     window.addEventListener('pos_sale_completed', handleUpdate);
     window.addEventListener('pos_data_updated', handleUpdate);
+    window.addEventListener('local_db_restored', handleUpdate);
+    window.addEventListener('database-rehydrated', handleUpdate);
     window.addEventListener('storage', handleUpdate);
 
     return () => {
       window.removeEventListener('pos_sale_completed', handleUpdate);
       window.removeEventListener('pos_data_updated', handleUpdate);
+      window.removeEventListener('local_db_restored', handleUpdate);
+      window.removeEventListener('database-rehydrated', handleUpdate);
       window.removeEventListener('storage', handleUpdate);
     };
-  }, []);
+  }, [activeStore]);
 
   // Update scroll indicators
   const checkScroll = () => {
@@ -261,6 +449,7 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
 
   // Filter logic
   const now = new Date();
+  const selectedStoreObj = storesList.find((s) => s.id.toLowerCase() === selectedStore.toLowerCase());
   const filteredLogs = logs.filter(log => {
     // Module filter
     if (selectedModule !== 'ALL') {
@@ -268,14 +457,19 @@ export default function EmployeeAuditTrail({ settings, activeStore, userRole }: 
       const itemMod = (log.module || '').toUpperCase();
       if (target === 'PURCHASE' && itemMod !== 'PURCHASE' && itemMod !== 'PROCUREMENT') return false;
       if (target === 'EXPENSES' && itemMod !== 'EXPENSES' && itemMod !== 'EXPENSE') return false;
-      if (target === 'FINANCE' && itemMod !== 'FINANCE' && itemMod !== 'TRANSFER') return false;
+      if (target === 'FINANCE' && itemMod !== 'FINANCE' && itemMod !== 'TRANSFER' && itemMod !== 'PAYROLL') return false;
       if (target !== 'PURCHASE' && target !== 'EXPENSES' && target !== 'FINANCE' && itemMod !== target) {
         return false;
       }
     }
-    // Store filter
-    if (selectedStore !== 'ALL' && (log.store_id || '').toLowerCase() !== selectedStore.toLowerCase()) {
-      return false;
+    // Store filter (matches store ID or store name)
+    if (selectedStore !== 'ALL') {
+      const logStoreLower = (log.store_id || '').toLowerCase();
+      const targetStoreLower = selectedStore.toLowerCase();
+      const targetStoreNameLower = (selectedStoreObj?.name || '').toLowerCase();
+      if (logStoreLower !== targetStoreLower && (!targetStoreNameLower || logStoreLower !== targetStoreNameLower)) {
+        return false;
+      }
     }
     // Staff filter
     if (selectedStaff !== 'ALL' && (log.performed_by || '').toLowerCase() !== selectedStaff.toLowerCase()) {

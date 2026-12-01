@@ -144,7 +144,6 @@ function scrubCloudSnapshotTables(rawTables: Record<string, any[]>): Record<stri
     'brian banda',
     'alice@pos.zm',
     'brian@pos.zm',
-    'chiposha conwell',
     'owner@pos.zm',
     'jane carter',
     'marcus brody',
@@ -531,7 +530,7 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       updatedAt: nowIso,
     }));
 
-    const alRows = Array.isArray(tables.audit_logs) ? tables.audit_logs.slice(0, 100) : [];
+    const alRows = Array.isArray(tables.audit_logs) ? tables.audit_logs.slice(-500) : [];
     const cleanAL = dedupeByKey(
       alRows.filter((al: any) => al && al.id),
       (al: any) => al.id

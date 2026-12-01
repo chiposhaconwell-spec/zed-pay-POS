@@ -799,7 +799,7 @@ service cloud.firestore {
                          incoming().id == ledgerId &&
                          incoming().business_id == businessId &&
                          incoming().updatedAt == request.time &&
-                         isBusinessOwner(businessId) &&
+                         isBusinessMember(businessId) &&
                          (
                            incoming().ownerUid == request.auth.uid ||
                            incoming().ownerUid == get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid
@@ -814,7 +814,7 @@ service cloud.firestore {
                          incoming().ledger_type == existing().ledger_type &&
                          incoming().updatedAt == request.time &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['store_id', 'record_count', 'records', 'updatedAt']) &&
-                         isBusinessOwner(businessId);
+                         isBusinessMember(businessId);
         allow delete: if isSignedIn() && isValidId(businessId) && isValidId(ledgerId) && isBusinessOwner(businessId);
       }
     }
