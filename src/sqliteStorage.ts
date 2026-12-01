@@ -4,6 +4,15 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { Preferences } from '@capacitor/preferences';
 import { App as CapApp } from '@capacitor/app';
 
+import {
+  initOfflineSyncEngine,
+  saveTableSnapshotsToIndexedDB,
+  loadTableSnapshotsFromIndexedDB,
+  saveDurableReceiptLocally,
+  getAllDurableReceipts,
+  getDurableReceiptById,
+} from './services/offlineSyncEngine';
+
 const DB_NAME = 'pos_retail_db';
 const CACHE_FILENAME = 'pos_retail_device_cache.json';
 const LEGACY_SNAPSHOT_FILENAME = 'pos_retail_db_store.json';
@@ -14,11 +23,6 @@ let dbConnection: SQLiteDBConnection | null = null;
 let isSqliteReady = false;
 let isInitInProgress = false;
 
-/**
- * On-device SQLite scope:
- * Strictly restricted to read-through catalog/branch/customer caching and local receipts / offline ZRA fiscal queue.
- * Financial ledgers, double-entry journals, assets, equity, payroll, and centralized reports live in Firestore & Central Cloud SQL.
- */
 export const SQLITE_CACHE_TABLES = [
   'businesses',
   'stores',
@@ -42,8 +46,17 @@ export const SQLITE_SCOPED_TABLES: string[] = [
   ...SQLITE_RECEIPT_TABLES,
 ];
 
-// Kept for backward-compatible exports; SQLite storage itself only persists SQLITE_SCOPED_TABLES.
-export const ALL_TABLE_NAMES: string[] = [...SQLITE_SCOPED_TABLES];
+export const ALL_TABLE_NAMES: string[] = [
+  'products', 'customers', 'orders', 'order_items', 'accounts', 'transactions', 'ledger_entries',
+  'loans', 'loan_repayments', 'payment_webhooks', 'expenses', 'staff', 'shifts', 'shift_logs',
+  'cash_ups', 'stores', 'store_products', 'stock_transfers', 'audit_logs', 'fixed_assets',
+  'shareholders', 'equity_logs', 'laybys', 'layby_installments', 'payroll_entries', 'payment_methods',
+  'businesses', 'stock_takes', 'staff_messages', 'staff_tasks', 'shift_schedules',
+  'leave_requests', 'salary_advances', 'staff_attendance', 'employee_warnings',
+  'performance_reviews', 'staff_documents', 'staff_loans', 'staff_loan_repayments',
+  'zra_invoices', 'zra_sync_queue', 'suppliers', 'purchase_orders', 'purchase_order_items',
+  'local_receipts',
+];
 
 export interface LocalReceiptRecord {
   id: string;
@@ -271,6 +284,7 @@ export async function initSqliteStorage(): Promise<boolean> {
   isInitInProgress = true;
 
   try {
+    await initOfflineSyncEngine();
     const isNative = Capacitor.isNativePlatform();
 
     if (isNative) {
@@ -347,6 +361,8 @@ let pendingFlushData: Record<string, any[]> | null = null;
 let flushTimeout: any = null;
 
 export function registerPendingSync(tablesData: Record<string, any[]>) {
+  // Immediately persist full tables to durable IndexedDB (no 5MB quota truncation!)
+  void saveTableSnapshotsToIndexedDB(tablesData || {});
   pendingFlushData = filterToSqliteScope(tablesData || {});
   if (flushTimeout) clearTimeout(flushTimeout);
   flushTimeout = setTimeout(() => {
@@ -369,6 +385,8 @@ async function executePersistentFlush() {
   if (!pendingFlushData) return;
   const data = pendingFlushData;
   pendingFlushData = null;
+
+  void saveTableSnapshotsToIndexedDB(data);
 
   // 1. Filesystem on-device cache file (Android Directory.Data)
   try {
@@ -443,6 +461,20 @@ export async function loadTablesFromPersistentStorage(): Promise<Record<string, 
   const result: Record<string, any[]> = {};
   let foundAny = false;
 
+  // 1. First load durable snapshots from Browser IndexedDB (supports ALL 44 tables & large base64 images)
+  try {
+    const idbTables = await loadTableSnapshotsFromIndexedDB(ALL_TABLE_NAMES);
+    for (const [tbl, rows] of Object.entries(idbTables)) {
+      if (Array.isArray(rows) && rows.length > 0) {
+        result[tbl] = rows;
+        foundAny = true;
+      }
+    }
+  } catch (err) {
+    console.warn('[SqliteStorage] IndexedDB load warning:', err);
+  }
+
+  // 2. Also check Native SQLite on Capacitor Android if active
   if (isSqliteReady && dbConnection) {
     try {
       const isOpened = await dbConnection.isDBOpen();
@@ -452,42 +484,43 @@ export async function loadTablesFromPersistentStorage(): Promise<Record<string, 
         try {
           const res = await dbConnection.query(`SELECT * FROM ${table};`);
           if (res && res.values && res.values.length > 0) {
-            result[table] = res.values;
+            if (!result[table] || result[table].length === 0) {
+              result[table] = res.values;
+            }
             foundAny = true;
           }
         } catch {}
-      }
-
-      if (
-        foundAny &&
-        ((result['businesses'] && result['businesses'].length > 0) ||
-          (result['products'] && result['products'].length > 0) ||
-          (result['orders'] && result['orders'].length > 0))
-      ) {
-        return filterToSqliteScope(result);
       }
     } catch (err) {
       console.warn('[SqliteStorage] Failed to query SQLite cache, trying filesystem cache:', err);
     }
   }
 
-  for (const filename of [CACHE_FILENAME, LEGACY_SNAPSHOT_FILENAME]) {
-    try {
-      const file = await Filesystem.readFile({
-        path: filename,
-        directory: Directory.Data,
-        encoding: Encoding.UTF8,
-      });
-      if (file && typeof file.data === 'string') {
-        const parsed = JSON.parse(file.data);
-        if (parsed && typeof parsed === 'object') {
-          return filterToSqliteScope(parsed);
+  // 3. Also check Capacitor Filesystem cache files if needed
+  if (!foundAny) {
+    for (const filename of [CACHE_FILENAME, LEGACY_SNAPSHOT_FILENAME]) {
+      try {
+        const file = await Filesystem.readFile({
+          path: filename,
+          directory: Directory.Data,
+          encoding: Encoding.UTF8,
+        });
+        if (file && typeof file.data === 'string') {
+          const parsed = JSON.parse(file.data);
+          if (parsed && typeof parsed === 'object') {
+            for (const [tbl, rows] of Object.entries(parsed)) {
+              if (Array.isArray(rows) && rows.length > 0) {
+                result[tbl] = rows;
+                foundAny = true;
+              }
+            }
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
   }
 
-  return null;
+  return foundAny ? result : null;
 }
 
 // ============================================================================
@@ -513,19 +546,32 @@ function writeWebReceiptCache(rows: LocalReceiptRecord[]) {
   } catch {}
 }
 
-export async function saveReceiptToSqliteCache(receipt: LocalReceiptRecord): Promise<void> {
-  if (!receipt || !receipt.order_id || !receipt.business_id) return;
+export async function saveReceiptToSqliteCache(receipt: any): Promise<void> {
+  const resolvedOrderId = String(receipt?.order_id || receipt?.orderId || receipt?.id || '').trim();
+  if (!receipt || !resolvedOrderId || !receipt.business_id) return;
 
   const clean: LocalReceiptRecord = {
     ...receipt,
-    id: receipt.id || `${receipt.tx_type || 'SALE'}_${receipt.order_id}`,
+    order_id: resolvedOrderId,
+    id: receipt.id || `${receipt.tx_type || 'SALE'}_${resolvedOrderId}`,
     mirror_status: receipt.mirror_status || 'PENDING',
     created_at: receipt.created_at || new Date().toISOString(),
   };
 
   // Update web receipt cache immediately (for offline lookup & web preview)
-  const existing = readWebReceiptCache().filter((r) => r.id !== clean.id);
+  const existing = readWebReceiptCache().filter((r) => r.id !== clean.id && r.order_id !== resolvedOrderId);
   writeWebReceiptCache([clean, ...existing]);
+
+  // Also persist durably to IndexedDB receipts store if not already saved with inventory keys
+  if (!getDurableReceiptById(resolvedOrderId, clean.business_id)) {
+    saveDurableReceiptLocally({
+      businessId: clean.business_id,
+      storeId: clean.store_id || 'MAIN',
+      orderId: resolvedOrderId,
+      receiptPayload: clean,
+      inventoryRecordKeys: Array.isArray(receipt.inventoryRecordKeys) ? receipt.inventoryRecordKeys : [],
+    });
+  }
 
   // Write to native SQLite local_receipts table when on Capacitor Android
   if (isSqliteReady && dbConnection) {
@@ -612,13 +658,26 @@ export async function getCachedReceiptsFromSqlite(
     } catch {}
   }
 
-  return readWebReceiptCache()
-    .filter((r) => {
-      if (r.business_id !== businessId) return false;
-      if (storeId && storeId !== 'all' && r.store_id !== storeId) return false;
-      return true;
-    })
-    .slice(0, limit);
+  const webRows = readWebReceiptCache().filter((r) => {
+    if (r.business_id !== businessId) return false;
+    if (storeId && storeId !== 'all' && r.store_id !== storeId) return false;
+    return true;
+  });
+
+  const durableRows = getAllDurableReceipts(businessId).filter((r) => {
+    if (storeId && storeId !== 'all' && r.store_id !== storeId) return false;
+    return true;
+  });
+
+  const mergedMap = new Map<string, LocalReceiptRecord>();
+  for (const r of [...durableRows, ...webRows]) {
+    const key = String(r.order_id || r.orderId || r.id || '');
+    if (key && !mergedMap.has(key)) {
+      mergedMap.set(key, r as LocalReceiptRecord);
+    }
+  }
+
+  return Array.from(mergedMap.values()).slice(0, limit);
 }
 
 export async function purgeBusinessFromSqliteCache(businessId: string): Promise<void> {

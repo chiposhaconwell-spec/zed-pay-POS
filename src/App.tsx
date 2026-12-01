@@ -36,6 +36,8 @@ import {
   purgeBusinessFromLocalDatabase,
   getPermanentCompanyIdForUser,
   setPermanentCompanyIdForUser,
+  checkPendingRecordsBeforeLogout,
+  processOfflineSyncQueue,
 } from './db';
 import {
   auth,
@@ -221,6 +223,14 @@ export default function App() {
   const [isHeaderSyncing, setIsHeaderSyncing] = useState(false);
   const [lastHeaderSyncMsg, setLastHeaderSyncMsg] = useState<string | null>(null);
   const [authFeedback, setAuthFeedback] = useState<{ type: 'error' | 'warning' | 'success'; text: string } | null>(null);
+  const [logoutPendingWarning, setLogoutPendingWarning] = useState<{
+    hasPendingRecords: boolean;
+    unsyncedCount: number;
+    pendingCount: number;
+    failedCount: number;
+    warningMessage: string;
+  } | null>(null);
+  const [isRetryingPreLogoutSync, setIsRetryingPreLogoutSync] = useState(false);
 
   const permittedSettingsTabs = getPermittedSettingsTabs(userRole, userPermissions);
   const hasAnySettingsAccess = permittedSettingsTabs.length > 0;
@@ -1566,6 +1576,9 @@ export default function App() {
 
             const primaryBizId = wsSnapshot.businessId;
 
+            // Upload any pending local records for this company before pulling remote state
+            await processOfflineSyncQueue({ businessId: primaryBizId, forceRetryFailed: true }).catch(() => null);
+
             if (hadLocalMatchesAtStart) {
               await pullDatabaseFromServer(primaryBizId, cleanEmail, credHash, { timeoutMs: 5000 }).catch(
                 () => null
@@ -1708,8 +1721,20 @@ export default function App() {
     }
   };
 
-  const handleLogoutAccount = async () => {
+  const handleLogoutAccount = async (forceLogoutPreservePending: boolean = false) => {
     const logoutBizId = activeBusiness?.id;
+
+    // Protect data during logout: check for pending uploads first
+    if (!forceLogoutPreservePending && logoutBizId && logoutBizId !== 'default_biz') {
+      const pendingCheck = checkPendingRecordsBeforeLogout(logoutBizId);
+      if (pendingCheck.hasPendingRecords) {
+        setLogoutPendingWarning(pendingCheck);
+        return;
+      }
+    }
+
+    setLogoutPendingWarning(null);
+
     if (
       logoutBizId &&
       logoutBizId !== 'default_biz' &&
@@ -1718,12 +1743,17 @@ export default function App() {
     ) {
       try {
         await Promise.race([
+          processOfflineSyncQueue({ businessId: logoutBizId, forceRetryFailed: true }),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+        await Promise.race([
           backupToCloud(logoutBizId, { silentIfNotOwner: true }),
           new Promise((resolve) => setTimeout(resolve, 2500)),
         ]);
       } catch {}
     }
 
+    // Never delete products, stock, sales, receipts, pending transactions, or local database contents on logout
     localStorage.removeItem('pos_authenticated_session');
     localStorage.removeItem('active_business_profile');
     localStorage.removeItem('active_store_branch');
@@ -2419,13 +2449,15 @@ export default function App() {
             )}
 
             <button
-              onClick={handleLogoutAccount}
+              onClick={() => handleLogoutAccount(false)}
               title="Log Out or Switch Account / Branch"
               className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white border border-rose-500 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider cursor-pointer transition-all shadow-xs"
             >
               <LogOut size={12} />
               <span>Log Out</span>
             </button>
+
+            <OfflineIndicator />
           </div>
         </div>
 
@@ -2447,7 +2479,7 @@ export default function App() {
                       activeStore={activeStore}
                       userRole={userRole}
                       accessibleStores={accessibleStores}
-                      onLogout={handleLogoutAccount}
+                      onLogout={() => handleLogoutAccount(false)}
                       initialAction={billingCounterAction}
                       onClearInitialAction={() => setBillingCounterAction(null)}
                       onCartCheckedOut={() => setSqlSeedTrigger(prev => prev + 1)}
@@ -2791,13 +2823,14 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
-                      onClick={handleLogoutAccount}
+                      onClick={() => handleLogoutAccount(false)}
                       className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 cursor-pointer shadow-2xs"
                       title="Log Out of Account"
                     >
                       <LogOut size={12} />
                       <span>Log Out</span>
                     </button>
+                    <OfflineIndicator />
                     <button
                       onClick={() => setShowNavDrawer(false)}
                       className="text-slate-400 hover:text-slate-700 p-1 rounded-md transition-colors cursor-pointer"
@@ -3949,12 +3982,113 @@ export default function App() {
         </div>
       )}
 
+      {/* PRE-LOGOUT PENDING SYNCHRONISATION PROTECTION WARNING MODAL */}
+      {logoutPendingWarning && (
+        <div className="fixed inset-0 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 z-50 select-none">
+          <motion.div
+            initial={{ scale: 0.95, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            className="w-full max-w-md bg-slate-900 border border-amber-500/40 text-slate-100 rounded-2xl p-5 flex flex-col gap-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-400">
+                  <AlertCircle size={20} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black uppercase tracking-wider text-white">
+                    Unsynchronised Records Warning
+                  </h3>
+                  <p className="text-[11px] text-amber-300 font-semibold">
+                    {logoutPendingWarning.unsyncedCount} local record(s) are pending cloud upload
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLogoutPendingWarning(null)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg bg-slate-800 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3.5 text-xs text-slate-300 space-y-2 leading-relaxed">
+              <p>{logoutPendingWarning.warningMessage}</p>
+              <div className="flex items-center gap-3 pt-1 font-mono text-[11px]">
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                  Pending Upload: {logoutPendingWarning.pendingCount}
+                </span>
+                {logoutPendingWarning.failedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                    Failed Retry: {logoutPendingWarning.failedCount}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-emerald-400 font-semibold pt-1">
+                Zero-Data-Loss Guarantee: Logging out will NOT delete your local products, stock, sales, receipts, or pending queue. They will automatically resume uploading on next login.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isRetryingPreLogoutSync}
+                onClick={async () => {
+                  setIsRetryingPreLogoutSync(true);
+                  try {
+                    await processOfflineSyncQueue({
+                      businessId: activeBusiness?.id,
+                      forceRetryFailed: true,
+                    });
+                    const recheck = checkPendingRecordsBeforeLogout(activeBusiness?.id);
+                    if (!recheck.hasPendingRecords) {
+                      await handleLogoutAccount(true);
+                    } else {
+                      setLogoutPendingWarning(recheck);
+                    }
+                  } finally {
+                    setIsRetryingPreLogoutSync(false);
+                  }
+                }}
+                className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-black uppercase rounded-xl text-xs tracking-wider cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw size={14} className={isRetryingPreLogoutSync ? 'animate-spin' : ''} />
+                <span>
+                  {isRetryingPreLogoutSync
+                    ? 'Synchronising Pending Records...'
+                    : 'Retry Synchronisation Now'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleLogoutAccount(true)}
+                className="w-full py-2.5 px-4 bg-amber-600 hover:bg-amber-500 text-white font-black uppercase rounded-xl text-xs tracking-wider cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <LogOut size={14} />
+                <span>
+                  Log Out &amp; Preserve {logoutPendingWarning.unsyncedCount} Pending Record(s)
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLogoutPendingWarning(null)}
+                className="w-full py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-xs cursor-pointer"
+              >
+                Cancel &amp; Stay Logged In
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+
       <ShareAppApkModal
         isOpen={showShareAppModal}
         onClose={() => setShowShareAppModal(false)}
         storeName={settings.storeName || activeBusiness.name}
       />
-      <OfflineIndicator />
     </AndroidShell>
   );
 }

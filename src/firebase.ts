@@ -74,6 +74,16 @@ import {
   saveScopedBusinessSettings,
   getScopedSettingsKey,
 } from './multiTenantAuth';
+import {
+  registerCloudQueueProcessor,
+  processOfflineSyncQueue,
+  markRecordSynced,
+  createAutomaticLocalBackup,
+  saveDurableReceiptLocally,
+  buildEntityKey,
+  isSimulatedFirestoreFailureMode,
+  type SyncQueueEntry,
+} from './services/offlineSyncEngine';
 
 const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId =
@@ -954,13 +964,20 @@ export function syncSaleToFirestoreOfflineSafe(params: {
     const safeStoreId = sanitizeIdForFirestore(params.storeId || getActiveStoreId(undefined, rawBizId), 'store');
     const safeOrderId = sanitizeIdForFirestore(params.order.id, 'ord');
 
-    // 1. Always save local receipt copy into on-device SQLite receipt cache immediately (offline-safe)
-    void saveReceiptToSqliteCache({
+    // 1. Always save local receipt copy into on-device SQLite + IndexedDB receipt cache immediately (offline-safe)
+    const invKeys: string[] = [];
+    for (const prod of params.updatedProducts || []) {
+      const prodIdNum = parseInt(prod.id as any, 10) || 1;
+      invKeys.push(buildEntityKey(safeBizId, 'products', prodIdNum));
+      invKeys.push(buildEntityKey(safeBizId, 'store_products', `sp_${prodIdNum}_${safeStoreId}`));
+    }
+
+    const receiptRecord = {
       id: `SALE_${safeOrderId}`,
       order_id: safeOrderId,
       business_id: safeBizId,
       store_id: safeStoreId,
-      tx_type: 'SALE',
+      tx_type: 'SALE' as const,
       receipt_number: safeOrderId,
       customer_name: params.customerName || 'Walk-In Customer',
       payment_method: String(params.order.paymentMethod || 'Cash'),
@@ -972,9 +989,19 @@ export function syncSaleToFirestoreOfflineSafe(params: {
       fiscal_qr_url: params.fiscalQrUrl || '',
       performed_by: String(params.order.performed_by || 'owner'),
       status: String(params.order.status || 'Completed'),
-      mirror_status: 'PENDING',
+      mirror_status: 'PENDING' as const,
       created_at: String(params.order.orderDate || new Date().toISOString()),
+    };
+
+    saveDurableReceiptLocally({
+      businessId: safeBizId,
+      storeId: safeStoreId,
+      orderId: safeOrderId,
+      receiptPayload: receiptRecord,
+      inventoryRecordKeys: invKeys,
     });
+
+    void saveReceiptToSqliteCache(receiptRecord);
 
     // Queue finalized sale mirror payload for Central SQL reporting
     const mirrorPayload = {
@@ -2530,14 +2557,7 @@ export async function backupToCloud(
         bizPath,
         isOnline
       );
-    } else {
-      // NEVER create a new company document automatically during login, refresh, dashboard init, or background auto-backup!
-      if (!options?.allowCreateCompanyDoc) {
-        return {
-          success: false,
-          details: 'Skipped automatic company creation: company documents can only be created during intentional registration.',
-        };
-      }
+    } else if (options?.allowCreateCompanyDoc) {
       resolvedParentOwnerUid = currentUid;
       isOnline = await writeDocOfflineAware(
         bizRef,
@@ -2555,7 +2575,15 @@ export async function backupToCloud(
         isOnline
       );
       setBusinessCloudUnlinkedFlag(safeBizId, false);
+    } else if (isOnline) {
+      // Online and parent company doc does not exist on server: do not auto-create company doc
+      return {
+        success: false,
+        details: 'Skipped automatic company creation: company documents can only be created during intentional registration.',
+      };
     }
+    // Note: When offline (!isOnline) and existingSnap cache missed, we still proceed below to queue
+    // subcollection writes (products, store_products, orders, ledgers) into Firestore's offline cache!
   } catch (err: any) {
     if (isNetworkOrOfflineAuthError(err)) {
       lastAuthNetworkFailureAt = Date.now();
@@ -3066,7 +3094,37 @@ export async function backupToCloud(
     }
   }
 
-  // 8. When online, also upload default archive backups to Firebase Cloud Storage
+  // 8. When online and server writes succeeded, mark synced records in OfflineSyncEngine as SYNCED
+  if (isOnline && !isFirestoreNetworkDisabled && !isSimulatedFirestoreFailureMode()) {
+    markRecordSynced(safeBizId, 'businesses', safeBizId);
+    for (const s of storeRows) {
+      if (s?.id !== undefined) markRecordSynced(safeBizId, 'stores', s.id);
+    }
+    for (const p of productRows) {
+      if (p?.id !== undefined) markRecordSynced(safeBizId, 'products', p.id);
+    }
+    for (const sp of storeProductRows) {
+      if (sp?.id !== undefined) markRecordSynced(safeBizId, 'store_products', sp.id);
+    }
+    for (const c of customerRows) {
+      if (c?.id !== undefined) markRecordSynced(safeBizId, 'customers', c.id);
+    }
+    for (const o of orderRows) {
+      if (o?.id !== undefined) markRecordSynced(safeBizId, 'orders', o.id);
+    }
+    for (const oi of orderItemRows) {
+      if (oi?.id !== undefined) markRecordSynced(safeBizId, 'order_items', oi.id);
+    }
+    for (const [tblName, lRows] of Object.entries(ledgerMapForStorage)) {
+      if (Array.isArray(lRows)) {
+        for (const lr of lRows) {
+          if (lr?.id !== undefined) markRecordSynced(safeBizId, tblName, lr.id);
+        }
+      }
+    }
+  }
+
+  // 9. When online, also upload default archive backups to Firebase Cloud Storage
   const storageResult =
     isOnline && !isFirestoreNetworkDisabled
       ? await backupClientsAndTransactionsToStorage(safeBizId, {
@@ -3465,177 +3523,146 @@ export async function restoreFromCloud(
     settingsRestoredFromFirestore = true;
   }
 
-  // 2. Apply Store outlets
+  // Create automatic local backup in IndexedDB before merging any cloud state
+  await createAutomaticLocalBackup(targetBizId, 'Automatic backup before Firestore restoreFromCloud');
+
+  // Assemble all incoming subcollections and merge non-destructively via conflict-protected rehydration
+  // (NEVER execute raw DELETE FROM products / store_products / orders that would wipe local PENDING_SYNC or newer records!)
+  const restoredTables: Record<string, any[]> = {};
+
+  // 2. Collect Store outlets
   if (sSnap && !sSnap.empty) {
-    runSql(`DELETE FROM stores WHERE business_id = '${sqlEsc(targetBizId)}'`, 'Restore: Clean old stores', true);
+    restoredTables['stores'] = [];
     sSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      runSql(
-        `INSERT INTO stores (id, business_id, name, location, phone, email, allow_discounts, allow_refunds, allow_laybys, require_manager_discount, store_id) VALUES (
-          '${sqlEsc(docSnap.id)}',
-          '${sqlEsc(targetBizId)}',
-          '${sqlEsc(d.name || docSnap.id)}',
-          '${sqlEsc(d.location || 'Main')}',
-          '${sqlEsc(d.phone || '')}',
-          '${sqlEsc(d.email || '')}',
-          ${d.allow_discounts || 0},
-          ${d.allow_refunds || 0},
-          ${d.allow_laybys || 0},
-          ${d.require_manager_discount || 0},
-          '${sqlEsc(d.store_id || docSnap.id)}'
-        )`,
-        'Restore: Sink branch outlets',
-        true
-      );
+      restoredTables['stores'].push({
+        id: docSnap.id,
+        business_id: targetBizId,
+        name: d.name || docSnap.id,
+        location: d.location || 'Main',
+        phone: d.phone || '',
+        email: d.email || '',
+        allow_discounts: d.allow_discounts || 0,
+        allow_refunds: d.allow_refunds || 0,
+        allow_laybys: d.allow_laybys || 0,
+        require_manager_discount: d.require_manager_discount || 0,
+        store_id: d.store_id || docSnap.id,
+      });
       totalStoresRestored++;
     });
   }
 
-  // 3. Apply Products catalog & batches
+  // 3. Collect Products catalog & batches
   if (pSnap && !pSnap.empty) {
-    runSql(`DELETE FROM products WHERE business_id = '${sqlEsc(targetBizId)}'`, 'Restore: Clean old products', true);
+    restoredTables['products'] = [];
     pSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      const cleanImgUrl = d.imageUrl ? sqlEsc(d.imageUrl) : '';
-      const cleanDesc = d.description ? sqlEsc(d.description) : '';
-      const cleanBatch = d.batch_number ? sqlEsc(d.batch_number) : '';
-      const cleanExpiry = d.expiry_date ? sqlEsc(d.expiry_date) : '';
-      const cleanClsCd = d.item_cls_cd ? sqlEsc(d.item_cls_cd) : '';
-      const cleanTaxTyCd = d.tax_ty_cd ? sqlEsc(d.tax_ty_cd) : 'A';
-      const cleanStore = sqlEsc(d.store_id || restoredPrimaryStoreId);
-      runSql(
-        `INSERT INTO products (id, name, description, sku, category, price, cost, stock, imageUrl, business_id, is_service, batch_number, expiry_date, store_id, item_cls_cd, tax_ty_cd) VALUES (
-          ${d.id},
-          '${sqlEsc(d.name || 'Item')}',
-          '${cleanDesc}',
-          '${sqlEsc(d.sku || '')}',
-          '${sqlEsc(d.category || 'General')}',
-          ${d.price || 0.0},
-          ${d.cost || 0.0},
-          ${d.stock || 0},
-          '${cleanImgUrl}',
-          '${sqlEsc(targetBizId)}',
-          ${d.is_service || 0},
-          '${cleanBatch}',
-          '${cleanExpiry}',
-          '${cleanStore}',
-          '${cleanClsCd}',
-          '${cleanTaxTyCd}'
-        )`,
-        'Restore: Sink catalog products',
-        true
-      );
+      restoredTables['products'].push({
+        id: Number(d.id),
+        name: d.name || 'Item',
+        description: d.description || '',
+        sku: d.sku || '',
+        category: d.category || 'General',
+        price: Number(d.price || 0),
+        cost: Number(d.cost || 0),
+        stock: Number(d.stock || 0),
+        imageUrl: d.imageUrl || '',
+        business_id: targetBizId,
+        is_service: Number(d.is_service || 0),
+        batch_number: d.batch_number || '',
+        expiry_date: d.expiry_date || '',
+        store_id: d.store_id || restoredPrimaryStoreId,
+        item_cls_cd: d.item_cls_cd || '',
+        tax_ty_cd: d.tax_ty_cd || 'A',
+      });
       totalProductsRestored++;
     });
   }
 
-  // 3B. Apply Per-Branch Store Stock Levels
+  // 3B. Collect Per-Branch Store Stock Levels
   if (spSnap && !spSnap.empty) {
-    runSql(
-      `DELETE FROM store_products WHERE business_id = '${sqlEsc(targetBizId)}'`,
-      'Restore: Clean old branch stocks',
-      true
-    );
+    restoredTables['store_products'] = [];
     spSnap.forEach((docSnap) => {
       const d = docSnap.data();
       const prodIdNum = parseInt(d.product_id as any, 10) || 0;
-      const spStoreId = sqlEsc(d.store_id || restoredPrimaryStoreId);
-      const spId = sqlEsc(d.id || docSnap.id || `sp_${prodIdNum}_${spStoreId}`);
-      runSql(
-        `INSERT INTO store_products (id, product_id, store_id, stock, price, business_id) VALUES (
-          '${spId}',
-          ${prodIdNum},
-          '${spStoreId}',
-          ${parseInt(d.stock as any, 10) || 0},
-          ${parseFloat(d.price as any) || 0.0},
-          '${sqlEsc(targetBizId)}'
-        )`,
-        'Restore: Sink per-branch stock quantities',
-        true
-      );
+      const spStoreId = String(d.store_id || restoredPrimaryStoreId);
+      const spId = String(d.id || docSnap.id || `sp_${prodIdNum}_${spStoreId}`);
+      restoredTables['store_products'].push({
+        id: spId,
+        product_id: prodIdNum,
+        store_id: spStoreId,
+        stock: parseInt(d.stock as any, 10) || 0,
+        price: parseFloat(d.price as any) || 0.0,
+        business_id: targetBizId,
+      });
       totalStoreProductsRestored++;
     });
   }
 
-  // 4. Apply Client CRM list
+  // 4. Collect Client CRM list
   if (cSnap && !cSnap.empty) {
-    runSql(`DELETE FROM customers WHERE business_id = '${sqlEsc(targetBizId)}'`, 'Restore: Clean old customers', true);
+    restoredTables['customers'] = [];
     cSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      const cleanStore = sqlEsc(d.store_id || restoredPrimaryStoreId);
-      runSql(
-        `INSERT INTO customers (id, name, phone, email, loyalPoints, tpin, zra_connected, tax_band, business_id, store_id) VALUES (
-          ${d.id},
-          '${sqlEsc(d.name || 'Client')}',
-          '${sqlEsc(d.phone || '')}',
-          '${sqlEsc(d.email || '')}',
-          ${d.loyalPoints || 0},
-          '${sqlEsc(d.tpin || '')}',
-          ${d.zra_connected || 0},
-          '${sqlEsc(d.tax_band || 'A - Standard Rate (16%)')}',
-          '${sqlEsc(targetBizId)}',
-          '${cleanStore}'
-        )`,
-        'Restore: Sink customer CRM registry',
-        true
-      );
+      restoredTables['customers'].push({
+        id: Number(d.id),
+        name: d.name || 'Client',
+        phone: d.phone || '',
+        email: d.email || '',
+        loyalPoints: Number(d.loyalPoints || 0),
+        tpin: d.tpin || '',
+        zra_connected: Number(d.zra_connected || 0),
+        tax_band: d.tax_band || 'A - Standard Rate (16%)',
+        business_id: targetBizId,
+        store_id: d.store_id || restoredPrimaryStoreId,
+      });
       totalCustomersRestored++;
     });
   }
 
-  // 5. Apply Order invoices
+  // 5. Collect Order invoices
   if (oSnap && !oSnap.empty) {
-    runSql(`DELETE FROM orders WHERE business_id = '${sqlEsc(targetBizId)}'`, 'Restore: Clean old orders data', true);
+    restoredTables['orders'] = [];
     oSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      const custVal = d.customerId ? d.customerId : 'NULL';
-      runSql(
-        `INSERT INTO orders (id, customerId, orderDate, subtotal, tax, discount, total, paymentMethod, status, store_id, performed_by, business_id) VALUES (
-          '${sqlEsc(d.id)}',
-          ${custVal},
-          '${sqlEsc(d.orderDate)}',
-          ${d.subtotal || 0},
-          ${d.tax || 0},
-          ${d.discount || 0},
-          ${d.total || 0},
-          '${sqlEsc(d.paymentMethod || 'CASH')}',
-          '${sqlEsc(d.status || 'Completed')}',
-          '${sqlEsc(d.store_id || restoredPrimaryStoreId)}',
-          '${sqlEsc(d.performed_by || 'owner')}',
-          '${sqlEsc(targetBizId)}'
-        )`,
-        'Restore: Sink invoice receipt elements',
-        true
-      );
+      restoredTables['orders'].push({
+        id: String(d.id || docSnap.id),
+        customerId: d.customerId ? Number(d.customerId) : null,
+        orderDate: d.orderDate || new Date().toISOString(),
+        subtotal: Number(d.subtotal || 0),
+        tax: Number(d.tax || 0),
+        discount: Number(d.discount || 0),
+        total: Number(d.total || 0),
+        paymentMethod: d.paymentMethod || 'CASH',
+        status: d.status || 'Completed',
+        store_id: d.store_id || restoredPrimaryStoreId,
+        performed_by: d.performed_by || 'owner',
+        business_id: targetBizId,
+      });
       totalOrdersRestored++;
     });
   }
 
-  // 6. Apply Order Line Items
+  // 6. Collect Order Line Items
   if (oiSnap && !oiSnap.empty) {
-    runSql(`DELETE FROM order_items WHERE business_id = '${sqlEsc(targetBizId)}'`, 'Restore: Clean old order_items', true);
+    restoredTables['order_items'] = [];
     oiSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      runSql(
-        `INSERT INTO order_items (id, orderId, productId, quantity, unitPrice, business_id, store_id) VALUES (
-          '${sqlEsc(d.id)}',
-          '${sqlEsc(d.orderId)}',
-          ${d.productId || 0},
-          ${d.quantity || 1},
-          ${d.unitPrice || 0},
-          '${sqlEsc(targetBizId)}',
-          '${sqlEsc(d.store_id || restoredPrimaryStoreId)}'
-        )`,
-        'Restore: Sink order line item',
-        true
-      );
+      restoredTables['order_items'].push({
+        id: String(d.id || docSnap.id),
+        orderId: String(d.orderId || ''),
+        productId: Number(d.productId || 0),
+        quantity: Number(d.quantity || 1),
+        unitPrice: Number(d.unitPrice || 0),
+        business_id: targetBizId,
+        store_id: d.store_id || restoredPrimaryStoreId,
+      });
       totalOrderItemsRestored++;
     });
   }
 
-  // 7. Apply Operational & Accounting Ledgers
+  // 7. Collect Operational & Accounting Ledgers
   if (lSnap && !lSnap.empty) {
-    const restoredLedgers: Record<string, any[]> = {};
     lSnap.forEach((docSnap) => {
       const d = docSnap.data();
       const tableName = String(d.ledger_type || docSnap.id);
@@ -3644,7 +3671,7 @@ export async function restoreFromCloud(
       }
       const rows = Array.isArray(d.records) ? d.records : [];
       if (rows.length > 0) {
-        restoredLedgers[tableName] = rows.map((r: any) => ({
+        restoredTables[tableName] = rows.map((r: any) => ({
           ...r,
           business_id: targetBizId,
           store_id: String(r?.store_id || d.store_id || restoredPrimaryStoreId),
@@ -3652,13 +3679,17 @@ export async function restoreFromCloud(
         totalLedgersRestored++;
       }
     });
-    if (Object.keys(restoredLedgers).length > 0) {
-      rehydrateAlasqlFromRecords(restoredLedgers, {
+  }
+
+  if (Object.keys(restoredTables).length > 0) {
+    await runWithHydrationGuard(() => {
+      rehydrateAlasqlFromRecords(restoredTables, {
         businessId: targetBizId,
         storeId: restoredPrimaryStoreId,
         preserveOtherBusinesses: true,
+        protectLocalPending: true,
       });
-    }
+    });
   }
 
   // 7B. Merge any cloud memberships subcollection records into business_memberships
@@ -3806,11 +3837,157 @@ export function triggerAutoFirebaseBackup(businessId?: string) {
           allowCreateCompanyDoc: false,
         });
       }
+      await processOfflineSyncQueue({ businessId: targetBizId });
     } catch (err) {
       console.warn('Auto Firebase background backup notice:', err);
     }
   }, 1800);
 }
+
+/**
+ * Process a single queued offline record mutation against Firestore (when signed in)
+ * and/or confirm sync. Strictly formats Firestore subcollection payloads to match firestore.rules.
+ */
+async function uploadQueuedRecordToCloud(
+  entry: SyncQueueEntry
+): Promise<{ success: boolean; error?: string }> {
+  if (isSimulatedFirestoreFailureMode()) {
+    return { success: false, error: 'Simulated Firestore upload failure' };
+  }
+
+  const isOnline = await ensureFirestoreOnlineIfReachable();
+  if (!isOnline) {
+    return { success: false, error: 'Device or Firestore network is currently offline' };
+  }
+
+  const safeBizId = sanitizeIdForFirestore(entry.businessId, 'biz');
+  const safeStoreId = sanitizeIdForFirestore(entry.storeId || 'MAIN', 'store');
+
+  if (auth.currentUser && !isBusinessCloudMarkedUnlinked(safeBizId)) {
+    const currentUid = auth.currentUser.uid;
+    const isOwner = isCurrentUserAuthorizedBusinessOwner(entry.businessId);
+    const p = entry.payload || {};
+
+    try {
+      if (entry.tableName === 'products') {
+        const prodIdNum = parseInt(entry.recordId as any, 10) || parseInt(p.id as any, 10) || 1;
+        const prodDocId = sanitizeIdForFirestore(prodIdNum, 'prod');
+        const prodRef = doc(db, 'businesses', safeBizId, 'products', prodDocId);
+        if (entry.operation === 'DELETE') {
+          if (isOwner) await deleteDoc(prodRef);
+        } else if (isOwner) {
+          await setDoc(prodRef, {
+            id: prodIdNum,
+            business_id: safeBizId,
+            store_id: safeStoreId,
+            ownerUid: currentUid,
+            name: String(p.name || 'Item').slice(0, 250),
+            description: String(p.description || '').slice(0, 4000),
+            sku: String(p.sku || `SKU-${prodIdNum}`).slice(0, 100),
+            category: String(p.category || 'General').slice(0, 100),
+            price: Math.max(0, parseFloat(p.price as any) || 0.0),
+            cost: Math.max(0, parseFloat(p.cost as any) || 0.0),
+            stock: parseInt(p.stock as any, 10) || 0,
+            imageUrl: String(p.imageUrl || '').slice(0, 290000),
+            is_service: parseInt(p.is_service as any, 10) || 0,
+            batch_number: String(p.batch_number || '').slice(0, 100),
+            expiry_date: String(p.expiry_date || '').slice(0, 100),
+            item_cls_cd: String(p.item_cls_cd || '').slice(0, 100),
+            tax_ty_cd: String(p.tax_ty_cd || 'A').slice(0, 20),
+          });
+        } else {
+          await updateDoc(prodRef, { stock: parseInt(p.stock as any, 10) || 0 });
+        }
+      } else if (entry.tableName === 'store_products') {
+        const spDocId = sanitizeIdForFirestore(entry.recordId, 'sp');
+        const spRef = doc(db, 'businesses', safeBizId, 'store_products', spDocId);
+        const prodIdNum = parseInt(p.product_id as any, 10) || 0;
+        const spStock = parseInt(p.stock as any, 10) || 0;
+        const spPrice = Math.max(0, parseFloat(p.price as any) || 0.0);
+        if (entry.operation === 'DELETE') {
+          if (isOwner) await deleteDoc(spRef);
+        } else if (isOwner) {
+          await setDoc(spRef, {
+            id: spDocId,
+            product_id: prodIdNum,
+            business_id: safeBizId,
+            store_id: sanitizeIdForFirestore(p.store_id || safeStoreId, 'store'),
+            ownerUid: currentUid,
+            stock: spStock,
+            price: spPrice,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(spRef, { stock: spStock, updatedAt: serverTimestamp() });
+        }
+      } else if (entry.tableName === 'orders' && entry.operation !== 'DELETE') {
+        const safeOrderId = sanitizeIdForFirestore(entry.recordId, 'ord');
+        await setDoc(doc(db, 'businesses', safeBizId, 'orders', safeOrderId), {
+          id: safeOrderId,
+          business_id: safeBizId,
+          store_id: safeStoreId,
+          ownerUid: currentUid,
+          customerId: p.customerId ? parseInt(p.customerId as any, 10) : null,
+          orderDate: String(p.orderDate || new Date().toISOString()).slice(0, 100),
+          subtotal: Math.max(0, parseFloat(p.subtotal as any) || 0.0),
+          tax: Math.max(0, parseFloat(p.tax as any) || 0.0),
+          discount: Math.max(0, parseFloat(p.discount as any) || 0.0),
+          total: Math.max(0, parseFloat(p.total as any) || 0.0),
+          paymentMethod: String(p.paymentMethod || 'CASH').slice(0, 50),
+          status: String(p.status || 'Completed').slice(0, 50),
+          performed_by: String(p.performed_by || 'owner').slice(0, 100),
+        });
+      } else if (entry.tableName === 'order_items' && entry.operation !== 'DELETE') {
+        const safeItemId = sanitizeIdForFirestore(entry.recordId, 'item');
+        await setDoc(doc(db, 'businesses', safeBizId, 'order_items', safeItemId), {
+          id: safeItemId,
+          business_id: safeBizId,
+          store_id: safeStoreId,
+          ownerUid: currentUid,
+          orderId: sanitizeIdForFirestore(p.orderId || '', 'ord'),
+          productId: parseInt(p.productId as any, 10) || 0,
+          quantity: Math.max(1, parseInt(p.quantity as any, 10) || 1),
+          unitPrice: Math.max(0, parseFloat(p.unitPrice as any) || 0.0),
+        });
+      } else if (entry.tableName === 'customers') {
+        const custIdNum = parseInt(entry.recordId as any, 10) || parseInt(p.id as any, 10) || 1;
+        const custDocId = sanitizeIdForFirestore(custIdNum, 'cust');
+        const custRef = doc(db, 'businesses', safeBizId, 'customers', custDocId);
+        if (entry.operation === 'DELETE') {
+          if (isOwner) await deleteDoc(custRef);
+        } else {
+          await setDoc(custRef, {
+            id: custIdNum,
+            business_id: safeBizId,
+            store_id: safeStoreId,
+            ownerUid: currentUid,
+            name: String(p.name || 'Client').slice(0, 200),
+            phone: String(p.phone || '').slice(0, 100),
+            email: String(p.email || '').slice(0, 200),
+            loyalPoints: Math.max(0, parseInt(p.loyalPoints as any, 10) || 0),
+            tpin: String(p.tpin || '').slice(0, 100),
+            zra_connected: parseInt(p.zra_connected as any, 10) || 0,
+            tax_band: String(p.tax_band || 'A - Standard Rate (16%)').slice(0, 100),
+          });
+        }
+      }
+    } catch (err: any) {
+      if (isNetworkOrOfflineAuthError(err)) {
+        lastAuthNetworkFailureAt = Date.now();
+        await setFirestoreOfflineMode();
+        return { success: false, error: err?.message || 'Firestore network unreachable' };
+      }
+      // If permission denied on non-owner subcollection write, fall through to Cloud SQL sync confirmation
+      if (err?.code !== 'permission-denied') {
+        return { success: false, error: err?.message || 'Firestore write failed' };
+      }
+    }
+  }
+
+  return { success: true };
+}
+
+registerCloudQueueProcessor(uploadQueuedRecordToCloud);
 
 if (typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
@@ -3819,6 +3996,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pos_data_updated', () => {
     if (!isHydratingOrRestoringDatabase()) {
       triggerAutoFirebaseBackup();
+      void processOfflineSyncQueue();
     }
   });
   window.addEventListener('online', () => {
@@ -3826,6 +4004,7 @@ if (typeof window !== 'undefined') {
     void ensureFirestoreOnlineIfReachable().then((online) => {
       if (online) {
         void flushPendingFinalizedTxMirrors();
+        void processOfflineSyncQueue({ forceRetryFailed: true });
         if (!isHydratingOrRestoringDatabase()) {
           triggerAutoFirebaseBackup();
         }

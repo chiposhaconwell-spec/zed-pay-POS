@@ -41,7 +41,7 @@ import {
   Zap,
   Bluetooth
 } from 'lucide-react';
-import { runSql, getCentralBranches, persistTablesToStorage, triggerLoanSweep, upsertCustomerSync, logEmployeeAudit, syncAllAccountingSystems, pullDatabaseFromServer, pushDatabaseToServer, toLocalDateKey, resolvePaymentMethodBucket, getCustomPaymentMethods, getMobileMoneyOptions, resolveSplitMobileProvider, calculateLoyaltyPoints, isWalkInCustomerName, getActiveBusinessId, getActiveStoreId, sqlEsc } from '../db';
+import { runSql, getCentralBranches, persistTablesToStorage, triggerLoanSweep, upsertCustomerSync, logEmployeeAudit, syncAllAccountingSystems, pullDatabaseFromServer, pushDatabaseToServer, toLocalDateKey, resolvePaymentMethodBucket, getCustomPaymentMethods, getMobileMoneyOptions, resolveSplitMobileProvider, calculateLoyaltyPoints, isWalkInCustomerName, getActiveBusinessId, getActiveStoreId, sqlEsc, hasSaleAlreadyBeenProcessed } from '../db';
 import { Product, Customer, StoreSettings, CustomPaymentMethod } from '../types';
 import {
   UserPermissions,
@@ -3111,7 +3111,12 @@ export default function BillingTerminal({
     // Save salesperson name in cache
     localStorage.setItem('quick_salesperson_name', effectiveQsCashierName);
 
-    const orderId = 'TXN-QS-' + Math.floor(100000 + Math.random() * 900000);
+    const activeBizId = getActiveBusinessId();
+    const activeStId = getActiveStoreId(activeStore, activeBizId);
+    let orderId = 'TXN-QS-' + Math.floor(100000 + Math.random() * 900000);
+    while (hasSaleAlreadyBeenProcessed(activeBizId, orderId)) {
+      orderId = 'TXN-QS-' + Math.floor(100000 + Math.random() * 900000);
+    }
     const dateStr = new Date().toISOString();
     const salesperson = effectiveQsCashierName;
     const qsCashierId = activeShift?.cashierId || localStorage.getItem('logged_in_user_email') || 'owner';
@@ -3120,9 +3125,6 @@ export default function BillingTerminal({
     const activeTaxRate = settings.taxRate;
     const taxAmountQS = subtotalAmt * (activeTaxRate / 100);
     const totalAmountQS = subtotalAmt + taxAmountQS;
-
-    const activeBizId = getActiveBusinessId();
-    const activeStId = getActiveStoreId(activeStore, activeBizId);
     const quickCustomer = quickSelectedCustomerId
       ? customers.find(c => String(c.id) === String(quickSelectedCustomerId)) || null
       : null;
@@ -3556,10 +3558,13 @@ export default function BillingTerminal({
   };
 
   const handleCompletePayment = async () => {
-    const orderId = 'TXN-' + Math.floor(1000 + Math.random() * 9000);
-    const dateStr = new Date().toISOString();
     const activeBizId = getActiveBusinessId();
     const activeStId = getActiveStoreId(activeStore, activeBizId);
+    let orderId = 'TXN-' + Math.floor(1000 + Math.random() * 9000);
+    while (hasSaleAlreadyBeenProcessed(activeBizId, orderId)) {
+      orderId = 'TXN-' + Math.floor(100000 + Math.random() * 900000);
+    }
+    const dateStr = new Date().toISOString();
 
     // Resolve dynamic customer auto-save & central CRM synchronization on checkout!
     let activeCustomerId: number | 'NULL' = 'NULL';

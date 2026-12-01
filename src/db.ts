@@ -18,6 +18,37 @@ import {
   deriveUserId,
   normalizeAuthEmail,
 } from './multiTenantAuth';
+import {
+  initOfflineSyncEngine,
+  saveTableSnapshotsToIndexedDB,
+  loadTableSnapshotsFromIndexedDB,
+  getHydratedTableSnapshotsSync,
+  mergeRemoteRecordsWithConflictProtection,
+  createAutomaticLocalBackup,
+  listLocalBackups,
+  getLatestLocalBackup,
+  enqueueRecordMutation,
+  markRecordSynced,
+  markRecordSyncFailed,
+  getRecordSyncStatus,
+  getRecordMeta,
+  getPendingSyncRecords,
+  processOfflineSyncQueue,
+  registerCloudQueueProcessor,
+  setSimulatedOfflineMode,
+  setSimulatedFirestoreFailureMode,
+  getSyncDashboardState,
+  subscribeToSyncDashboard,
+  checkPendingRecordsBeforeLogout,
+  saveDurableReceiptLocally,
+  getDurableReceiptById,
+  getAllDurableReceipts,
+  hasSaleAlreadyBeenProcessed,
+  getConflictLogs,
+  simulateBrowserColdRestart,
+  type QueuedSyncMutation,
+  type SyncStatus,
+} from './services/offlineSyncEngine';
 
 export {
   saveReceiptToSqliteCache,
@@ -25,6 +56,35 @@ export {
   getCachedReceiptsFromSqlite,
   purgeBusinessFromSqliteCache,
   type LocalReceiptRecord,
+  initOfflineSyncEngine,
+  saveTableSnapshotsToIndexedDB,
+  loadTableSnapshotsFromIndexedDB,
+  getHydratedTableSnapshotsSync,
+  enqueueRecordMutation,
+  markRecordSynced,
+  markRecordSyncFailed,
+  getRecordSyncStatus,
+  getRecordMeta,
+  getPendingSyncRecords,
+  processOfflineSyncQueue,
+  registerCloudQueueProcessor,
+  setSimulatedOfflineMode,
+  setSimulatedFirestoreFailureMode,
+  getSyncDashboardState,
+  subscribeToSyncDashboard,
+  checkPendingRecordsBeforeLogout,
+  createAutomaticLocalBackup,
+  listLocalBackups,
+  getLatestLocalBackup,
+  mergeRemoteRecordsWithConflictProtection,
+  saveDurableReceiptLocally,
+  getDurableReceiptById,
+  getAllDurableReceipts,
+  hasSaleAlreadyBeenProcessed,
+  getConflictLogs,
+  simulateBrowserColdRestart,
+  type QueuedSyncMutation,
+  type SyncStatus,
 };
 
 const PERMANENTLY_ERASED_BUSINESS_IDS = new Set<string>([
@@ -751,6 +811,51 @@ function translatePostgresToAlaSql(stmt: string): string {
   return escaped.trim();
 }
 
+const TRACKED_SYNC_TABLES = new Set<string>([
+  'products',
+  'store_products',
+  'orders',
+  'order_items',
+  'customers',
+  'suppliers',
+  'expenses',
+  'staff',
+  'payroll_entries',
+  'stores',
+  'businesses',
+  'laybys',
+  'layby_installments',
+  'cash_ups',
+  'stock_transfers',
+  'stock_takes',
+  'purchases_transit',
+  'transit_purchases',
+]);
+
+function extractTargetTableFromSql(stmt: string): { op: 'INSERT' | 'UPDATE' | 'DELETE'; table: string } | null {
+  const mInsert = stmt.match(/^\s*INSERT\s+(?:OR\s+REPLACE\s+)?INTO\s+[`"]?([A-Za-z0-9_]+)[`"]?/i);
+  if (mInsert) return { op: 'INSERT', table: mInsert[1].toLowerCase() };
+  const mUpdate = stmt.match(/^\s*UPDATE\s+[`"]?([A-Za-z0-9_]+)[`"]?/i);
+  if (mUpdate) return { op: 'UPDATE', table: mUpdate[1].toLowerCase() };
+  const mDelete = stmt.match(/^\s*DELETE\s+FROM\s+[`"]?([A-Za-z0-9_]+)[`"]?/i);
+  if (mDelete) return { op: 'DELETE', table: mDelete[1].toLowerCase() };
+  return null;
+}
+
+function rowContentFingerprint(row: any): string {
+  if (!row || typeof row !== 'object') return '';
+  const copy: Record<string, any> = {};
+  for (const k of Object.keys(row).sort()) {
+    if (k === 'sync_status' || k === 'version' || k === 'updated_at' || k === 'updated_by') continue;
+    copy[k] = row[k];
+  }
+  try {
+    return JSON.stringify(copy);
+  } catch {
+    return '';
+  }
+}
+
 // Custom SQL Query Runner with logging and PostgreSQL emulation
 export function runSql(sql: string, description: string = 'General Database Query', silent: boolean = false): { success: boolean; data: any; error?: string; affectedRows?: number } {
   // Setup custom functions inside AlaSQL context
@@ -778,12 +883,34 @@ export function runSql(sql: string, description: string = 'General Database Quer
   
   let lastResult: any = null;
   let totalAffected = 0;
+  const shouldTrackMutations = !isDbInitializing && !isHydratingOrRestoringDatabase();
+  const touchedTables = new Map<string, Map<string, { fp: string; row: any }>>();
   
   try {
     for (const rawStmt of statements) {
       const stmt = translatePostgresToAlaSql(rawStmt);
       if (!stmt || stmt.startsWith('---')) {
         continue; // skip mock placeholders
+      }
+
+      if (shouldTrackMutations) {
+        const targetInfo = extractTargetTableFromSql(stmt);
+        if (
+          targetInfo &&
+          TRACKED_SYNC_TABLES.has(targetInfo.table) &&
+          !touchedTables.has(targetInfo.table) &&
+          alasql?.tables?.[targetInfo.table]
+        ) {
+          const beforeMap = new Map<string, { fp: string; row: any }>();
+          const currentData = (alasql.tables[targetInfo.table].data || []) as any[];
+          for (const r of currentData) {
+            if (r && r.id !== undefined && r.id !== null) {
+              const rowKey = `${String(r.business_id || '')}::${String(r.id)}`;
+              beforeMap.set(rowKey, { fp: rowContentFingerprint(r), row: { ...r } });
+            }
+          }
+          touchedTables.set(targetInfo.table, beforeMap);
+        }
       }
       
       const res = alasql(stmt);
@@ -820,7 +947,63 @@ export function runSql(sql: string, description: string = 'General Database Quer
     if (!isDbInitializing && (upperSql.includes('INSERT') || upperSql.includes('UPDATE') || upperSql.includes('DELETE') || upperSql.includes('CREATE') || upperSql.includes('DROP'))) {
       if (upperSql.includes('INSERT') || upperSql.includes('UPDATE')) {
         stampTenantColumnsOnTables();
+        ensureSyncMetadataColumnsOnTables();
       }
+
+      if (shouldTrackMutations && touchedTables.size > 0) {
+        const activeBiz = getActiveBusinessId() || 'GLOBAL';
+        const activeStore = getActiveStoreId(undefined, activeBiz) || 'MAIN';
+        const nowIso = new Date().toISOString();
+
+        touchedTables.forEach((beforeMap, tableName) => {
+          const afterData = ((alasql?.tables?.[tableName]?.data || []) as any[]);
+          const seenAfterKeys = new Set<string>();
+
+          for (const r of afterData) {
+            if (!r || r.id === undefined || r.id === null) continue;
+            const rowBiz = String(r.business_id || activeBiz);
+            const rowKey = `${rowBiz}::${String(r.id)}`;
+            seenAfterKeys.add(rowKey);
+
+            const prev = beforeMap.get(rowKey);
+            const prevAlt = !prev ? beforeMap.get(`::${String(r.id)}`) : undefined;
+            const matchedPrev = prev || prevAlt;
+            const currentFp = rowContentFingerprint(r);
+
+            if (!matchedPrev || matchedPrev.fp !== currentFp) {
+              const nextVer = (Number(r.version || matchedPrev?.row?.version || 0) || 0) + 1;
+              r.version = nextVer;
+              r.updated_at = nowIso;
+              r.sync_status = 'PENDING_SYNC';
+              enqueueRecordMutation({
+                businessId: rowBiz,
+                storeId: String(r.store_id || activeStore),
+                tableName,
+                recordId: r.id,
+                operation: 'UPSERT',
+                payload: r,
+              });
+            }
+          }
+
+          beforeMap.forEach((prevVal, rowKey) => {
+            const prevId = String(prevVal.row?.id ?? '');
+            const prevBiz = String(prevVal.row?.business_id || activeBiz);
+            const canonicalKey = `${prevBiz}::${prevId}`;
+            if (!seenAfterKeys.has(rowKey) && !seenAfterKeys.has(canonicalKey)) {
+              enqueueRecordMutation({
+                businessId: prevBiz,
+                storeId: String(prevVal.row?.store_id || activeStore),
+                tableName,
+                recordId: prevId,
+                operation: 'DELETE',
+                payload: prevVal.row,
+              });
+            }
+          });
+        });
+      }
+
       persistTablesToStorage();
     }
     
@@ -1020,18 +1203,26 @@ export function persistTablesToStorage(_skipCloudSync: boolean = false) {
             try {
               localStorage.setItem(`${LOCAL_STORAGE_KEY_PREFIX}${tableName}`, JSON.stringify(rows));
             } catch {
-              // If large binary attachments (e.g. NRC/contract base64 on staff) blow storage quota,
-              // retry without oversized attachment blobs so employee accounts still survive refresh.
-              if (tableName === 'staff') {
-                try {
-                  const compactRows = rows.map((r: any) => ({
-                    ...r,
-                    nrc_file: typeof r?.nrc_file === 'string' && r.nrc_file.length > 20000 ? '' : r?.nrc_file,
-                    contract_file: typeof r?.contract_file === 'string' && r.contract_file.length > 20000 ? '' : r?.contract_file,
-                  }));
-                  localStorage.setItem(`${LOCAL_STORAGE_KEY_PREFIX}${tableName}`, JSON.stringify(compactRows));
-                } catch {}
-              }
+              // If large binary attachments or base64 product images blow the 5MB localStorage quota,
+              // store a compact copy in localStorage so localStorage never retains stale pre-edit rows,
+              // while the full unfiltered rows (including full product images) are saved in IndexedDB below.
+              try {
+                const compactRows = (Array.isArray(rows) ? rows : []).map((r: any) => {
+                  if (!r || typeof r !== 'object') return r;
+                  const copy = { ...r };
+                  if (typeof copy.imageUrl === 'string' && copy.imageUrl.length > 8000) {
+                    copy.imageUrl = '__IDB_IMAGE__';
+                  }
+                  if (typeof copy.nrc_file === 'string' && copy.nrc_file.length > 8000) {
+                    copy.nrc_file = '';
+                  }
+                  if (typeof copy.contract_file === 'string' && copy.contract_file.length > 8000) {
+                    copy.contract_file = '';
+                  }
+                  return copy;
+                });
+                localStorage.setItem(`${LOCAL_STORAGE_KEY_PREFIX}${tableName}`, JSON.stringify(compactRows));
+              } catch {}
             }
           } catch {
             // ignore table query errors
@@ -1039,8 +1230,10 @@ export function persistTablesToStorage(_skipCloudSync: boolean = false) {
         }
       }
     }
-    // Asynchronously flush ONLY on-device cache & receipt tables to native SQLite / cache file
-    registerPendingSync(sqliteCacheData);
+    // Immediately persist ALL tables (including full base64 product images) to durable IndexedDB
+    void saveTableSnapshotsToIndexedDB(allTablesData);
+    // Asynchronously flush on-device cache & receipt tables to native SQLite / cache file
+    registerPendingSync(allTablesData);
   } catch (e) {
     console.error('Failed to save state to storage:', e);
   }
@@ -1134,9 +1327,34 @@ export function toLocalDateKey(rawDate?: any): string {
   return match ? match[1] : '';
 }
 
+export function ensureSyncMetadataColumnsOnTables() {
+  if (!alasql?.tables) return;
+  const syncCols = [
+    { columnid: 'sync_status', dbtypeid: 'STRING' },
+    { columnid: 'version', dbtypeid: 'INT' },
+    { columnid: 'updated_at', dbtypeid: 'STRING' },
+    { columnid: 'updated_by', dbtypeid: 'STRING' },
+  ];
+  for (const tblName of ALL_TABLE_NAMES) {
+    const tblObj = alasql.tables[tblName] as any;
+    if (!tblObj || !Array.isArray(tblObj.columns)) continue;
+    const existing = new Set(tblObj.columns.map((c: any) => c.columnid));
+    for (const sc of syncCols) {
+      if (!existing.has(sc.columnid)) {
+        tblObj.columns.push(sc);
+      }
+    }
+  }
+}
+
 export function rehydrateAlasqlFromRecords(
   tablesData: Record<string, any[]>,
-  options?: { businessId?: string; storeId?: string; preserveOtherBusinesses?: boolean }
+  options?: {
+    businessId?: string;
+    storeId?: string;
+    preserveOtherBusinesses?: boolean;
+    protectLocalPending?: boolean;
+  }
 ) {
   if (!tablesData || typeof tablesData !== 'object') return;
   const dedupeTables = new Set([
@@ -1204,6 +1422,9 @@ export function rehydrateAlasqlFromRecords(
     getActiveStoreId(undefined, inferredBizId);
 
   ensureLaybysDiscountColumns();
+  ensureSyncMetadataColumnsOnTables();
+
+  const shouldProtectLocal = options?.protectLocalPending !== false;
 
   for (const [table, rows] of Object.entries(tablesData)) {
     if (!Array.isArray(rows)) continue;
@@ -1244,14 +1465,33 @@ export function rehydrateAlasqlFromRecords(
           return !rowBizId || !deletedBizSet.has(rowBizId);
         });
 
-      let mergedRows = stampedRows;
+      const currentRows: any[] = Array.isArray(tableObj.data) ? tableObj.data : [];
+      let targetBizRows = stampedRows;
+
+      if (shouldProtectLocal && table !== 'accounts') {
+        const currentSameBizRows = inferredBizId
+          ? currentRows.filter((r: any) => {
+              const rBiz = String(r?.business_id || (table === 'businesses' ? r?.id : '') || '').trim();
+              return !rBiz || rBiz === inferredBizId;
+            })
+          : currentRows;
+
+        const conflictMerge = mergeRemoteRecordsWithConflictProtection({
+          tableName: table,
+          localRows: currentSameBizRows,
+          remoteRows: stampedRows,
+          businessId: inferredBizId,
+        });
+        targetBizRows = conflictMerge.mergedRows;
+      }
+
+      let mergedRows = targetBizRows;
       if (options?.preserveOtherBusinesses && inferredBizId && table !== 'accounts') {
-        const currentRows = Array.isArray(tableObj.data) ? tableObj.data : [];
         const otherBizRows = currentRows.filter((r: any) => {
           const rBiz = String(r?.business_id || r?.id || '').trim();
           return rBiz && rBiz !== inferredBizId && !deletedBizSet.has(rBiz);
         });
-        mergedRows = [...otherBizRows, ...stampedRows];
+        mergedRows = [...otherBizRows, ...targetBizRows];
       }
 
       let cleanRows = mergedRows;
@@ -1643,6 +1883,13 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
         }
       }
     }
+    // Check if IndexedDB has durable records that need to be rehydrated into AlaSQL (e.g. after a cold restart or refresh)
+    try {
+      const idbSyncSnapshots = getHydratedTableSnapshotsSync(ALL_TABLE_NAMES);
+      if (hasAnyUserCreatedData(idbSyncSnapshots)) {
+        rehydrateAlasqlFromRecords(idbSyncSnapshots, { protectLocalPending: true });
+      }
+    } catch {}
     dedupeAndCleanBusinessesTable();
     ensurePayrollEntriesTable();
     ensureWorkspaceTables();
@@ -2530,28 +2777,56 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
     GROUP BY a.id, a.name, a.currency
   `, 'Durable Schema: Complete VIEW_ACCOUNT_BALANCES view aggregation');
 
-  // Check if we can recover data from localStorage synchronously, unless a forceReset is requested
+  // Check if we can recover data from IndexedDB + localStorage synchronously, unless a forceReset is requested
   let hasRecoveredData = false;
   if (!forceReset) {
     try {
       const recovered: Record<string, any[]> = {};
+      const idbSyncSnapshots = getHydratedTableSnapshotsSync(ALL_TABLE_NAMES);
+
       for (const table of ALL_TABLE_NAMES) {
-        const raw = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${table}`);
-        if (raw) {
-          try {
-            const rows = JSON.parse(raw);
-            if (Array.isArray(rows) && rows.length > 0) {
-              recovered[table] = rows;
-            }
-          } catch (e) {
-            // ignore
+        let lsRows: any[] = [];
+        if (typeof localStorage !== 'undefined') {
+          const raw = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${table}`);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                lsRows = parsed;
+              }
+            } catch {}
           }
+        }
+        const idbRows = Array.isArray(idbSyncSnapshots[table]) ? idbSyncSnapshots[table] : [];
+        if (idbRows.length > 0 && lsRows.length > 0) {
+          // Restore full images from IndexedDB if localStorage had compact '__IDB_IMAGE__' placeholders
+          const idbById = new Map<string, any>();
+          for (const ir of idbRows) {
+            if (ir && ir.id !== undefined) idbById.set(String(ir.id), ir);
+          }
+          const enrichedLs = lsRows.map((lr: any) => {
+            if (lr?.imageUrl === '__IDB_IMAGE__' && lr.id !== undefined) {
+              const match = idbById.get(String(lr.id));
+              if (match?.imageUrl) return { ...lr, imageUrl: match.imageUrl };
+            }
+            return lr;
+          });
+          const merged = mergeRemoteRecordsWithConflictProtection({
+            tableName: table,
+            localRows: idbRows,
+            remoteRows: enrichedLs,
+          });
+          recovered[table] = merged.mergedRows;
+        } else if (idbRows.length > 0) {
+          recovered[table] = idbRows;
+        } else if (lsRows.length > 0) {
+          recovered[table] = lsRows;
         }
       }
 
       // Clean slate check: if localStorage only has old preseeded demo data ('default_biz' / 'COF-001' / 'lusaka'), wipe it so the app starts genuinely blank
-      const migratedClean = localStorage.getItem(CLEAN_SLATE_MIGRATION_KEY);
-      if (!migratedClean) {
+      const migratedClean = typeof localStorage !== 'undefined' ? localStorage.getItem(CLEAN_SLATE_MIGRATION_KEY) : '1';
+      if (!migratedClean && typeof localStorage !== 'undefined') {
         localStorage.setItem(CLEAN_SLATE_MIGRATION_KEY, '1');
         if (isLegacyPreseededSnapshot(recovered)) {
           for (const table of ALL_TABLE_NAMES) {
@@ -2570,42 +2845,49 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
       if (hasAnyUserCreatedData(scrubbed)) {
         rehydrateAlasqlFromRecords(scrubbed);
         hasRecoveredData = true;
-        runSql('SELECT COUNT(*) AS biz_count FROM businesses', 'Persistent DB Recovery: Recovered user business data from LocalStorage');
+        runSql('SELECT COUNT(*) AS biz_count FROM businesses', 'Persistent DB Recovery: Recovered user business data from Durable Storage');
       }
     } catch (err) {
-      console.warn('LocalStorage recovery notice:', err);
+      console.warn('LocalStorage/IndexedDB recovery notice:', err);
     }
   } else {
-    // On explicit forceReset to blank, also clear cached localStorage tables
+    // On explicit forceReset to blank, create automatic backup before clearing cached localStorage tables
+    void createAutomaticLocalBackup(getActiveBusinessId(), 'Before explicit database forceReset');
     if (template === 'blank') {
       try {
-        for (const table of ALL_TABLE_NAMES) {
-          localStorage.removeItem(`${LOCAL_STORAGE_KEY_PREFIX}${table}`);
+        if (typeof localStorage !== 'undefined') {
+          for (const table of ALL_TABLE_NAMES) {
+            localStorage.removeItem(`${LOCAL_STORAGE_KEY_PREFIX}${table}`);
+          }
+          localStorage.removeItem('active_business_profile');
         }
-        localStorage.removeItem('active_business_profile');
       } catch {}
     }
   }
 
-  // Trigger background SQLite on-device cache & receipt store initialization
+  // Always hydrate and merge durable IndexedDB & SQLite records asynchronously (never skip when hasRecoveredData is true!)
   initSqliteStorage().then(async (ready) => {
-    if (ready && !forceReset && !hasRecoveredData) {
+    if (ready && !forceReset) {
       try {
         const rawPersistentData = await loadTablesFromPersistentStorage();
         const persistentData = rawPersistentData ? scrubLegacyPreseededRows(rawPersistentData) : null;
         if (persistentData && !isLegacyPreseededSnapshot(rawPersistentData || {}) && hasAnyUserCreatedData(persistentData)) {
-          console.log('[DB] Hydrated on-device catalog & receipt cache from SQLite');
           await runWithHydrationGuard(() => {
-            rehydrateAlasqlFromRecords(persistentData);
-            syncAllAccountingSystems('SQLite Cache Rehydration');
+            rehydrateAlasqlFromRecords(persistentData, {
+              protectLocalPending: true,
+            });
+            syncAllAccountingSystems('IndexedDB / SQLite Durable Rehydration');
+            persistTablesToStorage(true);
             notifySqlLogsUpdated();
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('database-rehydrated'));
+              window.dispatchEvent(new Event('local_db_restored'));
+              window.dispatchEvent(new Event('pos_data_updated'));
             }
           });
         }
       } catch (sqErr) {
-        console.warn('[DB] SQLite cache background rehydrate error:', sqErr);
+        console.warn('[DB] IndexedDB/SQLite background rehydrate error:', sqErr);
       }
     }
   }).catch((err) => {
@@ -2628,6 +2910,17 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
     syncUsersAndMembershipsFromLegacyTables();
     syncAllAccountingSystems('Database Initialization');
     persistTablesToStorage(true);
+  }
+}
+
+export function resetAlasqlInMemoryForColdRestart(): void {
+  isDbSchemaCreated = false;
+  if (alasql?.tables) {
+    for (const t of Object.keys(alasql.tables)) {
+      if (alasql.tables[t] && Array.isArray((alasql.tables[t] as any).data)) {
+        (alasql.tables[t] as any).data = [];
+      }
+    }
   }
 }
 
@@ -5419,6 +5712,11 @@ export async function pullDatabaseFromServer(
       };
     }
 
+    await createAutomaticLocalBackup(
+      String(targetBiz?.id || data.businessId || 'GLOBAL'),
+      'Automatic backup before Cloud SQL pull'
+    );
+
     await runWithHydrationGuard(() => {
       if (targetBiz && typeof localStorage !== 'undefined') {
         // Only update active_business_profile if it matches the active session's permanent company ID or no company is currently active
@@ -5438,6 +5736,7 @@ export async function pullDatabaseFromServer(
       rehydrateAlasqlFromRecords(cleanedTables, {
         businessId: targetBiz?.id || data.businessId,
         preserveOtherBusinesses: true,
+        protectLocalPending: true,
       });
       dedupeAndCleanBusinessesTable();
       syncUsersAndMembershipsFromLegacyTables(targetBiz?.id || data.businessId);

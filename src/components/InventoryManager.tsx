@@ -27,7 +27,7 @@ import {
   FileText,
   Tag
 } from 'lucide-react';
-import { runSql, getCentralBranches, persistTablesToStorage, logEmployeeAudit, getActiveBusinessId, getActiveStoreId, sqlEsc } from '../db';
+import { runSql, getCentralBranches, persistTablesToStorage, logEmployeeAudit, getActiveBusinessId, getActiveStoreId, sqlEsc, getRecordSyncStatus } from '../db';
 import { Product, StoreSettings } from '../types';
 import { motion, AnimatePresence, useDragControls } from 'motion/react';
 import { ZRA_TAX_TYPES } from '../zra/zraConfig';
@@ -1825,7 +1825,31 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                               );
                             })()}
                             <div className="flex-1 min-w-0 text-left">
-                              <p className="font-extrabold text-slate-800 text-xs">{prod.name}</p>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-extrabold text-slate-800 text-xs">{prod.name}</p>
+                                {(() => {
+                                  const syncInfo = getRecordSyncStatus('products', prod.id, getActiveBusinessId());
+                                  if (syncInfo.status === 'PENDING_SYNC' || syncInfo.status === 'SYNCING') {
+                                    return (
+                                      <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                                        PENDING SYNC • v{syncInfo.version}
+                                      </span>
+                                    );
+                                  }
+                                  if (syncInfo.status === 'FAILED_SYNC') {
+                                    return (
+                                      <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-red-100 text-red-700 border border-red-200" title={syncInfo.lastError || ''}>
+                                        FAILED SYNC • v{syncInfo.version}
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                      SYNCED • v{syncInfo.version}
+                                    </span>
+                                  );
+                                })()}
+                              </div>
                               <p className="text-[10px] font-mono font-semibold text-slate-400">SKU: {prod.sku}</p>
                               {!isEditing && prod.description && (
                                 <p className="text-[10px] text-slate-500 font-medium whitespace-pre-line line-clamp-2 mt-0.5 leading-snug" title={prod.description}>
