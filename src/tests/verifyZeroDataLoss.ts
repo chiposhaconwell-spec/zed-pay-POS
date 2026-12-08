@@ -24,6 +24,9 @@ import {
   getConflictLogs,
   simulateBrowserColdRestart,
   resetAlasqlInMemoryForColdRestart,
+  mergeRemoteRecordsWithConflictProtection,
+  parseExplicitStockQuantity,
+  resolveProtectedStockQuantity,
   QueuedSyncMutation,
 } from '../db';
 import {
@@ -617,6 +620,41 @@ async function runZeroDataLossVerificationSuite(): Promise<void> {
     `Stale v1 cloud data must NOT overwrite newer local v${currentMeta1005?.version} Product 1005 (got name=${p1005AfterStalePull.name}, price=${p1005AfterStalePull.price})`
   );
 
+  // Case C: Verify that '__IDB_IMAGE__' placeholders or blank remote imageUrl on newer stock updates NEVER erase synced product images
+  const newerRemoteStockOnlyUpdate1002 = {
+    id: 1002,
+    name: 'Edited Offline Product #2',
+    sku: 'SKU-OFF-002',
+    category: 'General',
+    price: 120,
+    cost: 42,
+    stock: 199,
+    imageUrl: '__IDB_IMAGE__',
+    business_id: TEST_BIZ_ID,
+    version: 99,
+    updated_at: new Date(Date.now() + 60000).toISOString(),
+  };
+
+  rehydrateAlasqlFromRecords(
+    {
+      products: [newerRemoteStockOnlyUpdate1002],
+    },
+    {
+      businessId: TEST_BIZ_ID,
+      protectLocalPending: true,
+    }
+  );
+
+  const allProdsFinalCheck = runSql(`SELECT * FROM products WHERE business_id = '${TEST_BIZ_ID}' ORDER BY id ASC`).data || [];
+  assert(allProdsFinalCheck.length === 20, `Must still have all 20 products after image preservation test`);
+  for (let i = 1; i <= 20; i++) {
+    const p = allProdsFinalCheck.find((row: any) => Number(row.id) === 1000 + i);
+    assert(
+      p && typeof p.imageUrl === 'string' && p.imageUrl.startsWith(`data:image/jpeg;base64,UPDATED_IMG_${i}_`),
+      `Product #${1000 + i} image must NEVER be lost or replaced by '__IDB_IMAGE__' after sync (got '${String(p?.imageUrl).slice(0, 40)}')`
+    );
+  }
+
   const conflicts = getConflictLogs(TEST_BIZ_ID);
   assert(conflicts.length >= 1, `Conflict detector must log an audit entry when rejecting stale cloud overwrite`);
   const backups = listLocalBackups();
@@ -626,7 +664,7 @@ async function runZeroDataLossVerificationSuite(): Promise<void> {
     id: 10,
     name: 'Verify that synchronised records are not overwritten by empty or stale data',
     passed: true,
-    details: `Verified both empty cloud payload protection (all 20 products preserved) and version/timestamp conflict resolution (local v${currentMeta1005?.version} Product #1005 rejected stale v1 remote data and logged conflict audit entry).`,
+    details: `Verified empty cloud payload protection (all 20 products preserved), version/timestamp conflict resolution (local v${currentMeta1005?.version} Product #1005 rejected stale v1 remote data), and product image protection against '__IDB_IMAGE__' or blank overwrites across all 20 synced products.`,
   });
 
   // Save final snapshots
@@ -637,8 +675,221 @@ async function runZeroDataLossVerificationSuite(): Promise<void> {
   const idbSnapCheck = await loadTableSnapshotsFromIndexedDB(['products', 'orders']);
   assert(Array.isArray(idbSnapCheck.products) && idbSnapCheck.products.length === 20, `IndexedDB snapshot must hold 20 products`);
 
+  // =========================================================================
+  // TEST 11: Cold service restart / unhydrated AlaSQL must NEVER wipe IndexedDB stock
+  // =========================================================================
+  await saveTableSnapshotsToIndexedDB({
+    products: [],
+    store_products: [],
+    orders: [],
+  });
+  const afterAccidentalEmptySave = await loadTableSnapshotsFromIndexedDB(['products', 'orders']);
+  assert(
+    Array.isArray(afterAccidentalEmptySave.products) && afterAccidentalEmptySave.products.length === 20,
+    `Unguarded empty snapshot during cold boot must NEVER wipe IndexedDB products (got ${afterAccidentalEmptySave.products?.length})`
+  );
+
+  // Clear localStorage completely and test initializeDatabase('blank', false) recovery
+  g.localStorage.removeItem('android_pos_db_products');
+  g.localStorage.removeItem('android_pos_db_store_products');
+  resetAlasqlInMemoryForColdRestart();
+  await simulateBrowserColdRestart();
+  await initializeDatabase('blank', false);
+  const afterColdRestartProds = runSql(`SELECT * FROM products WHERE business_id = '${TEST_BIZ_ID}'`).data || [];
+  assert(
+    afterColdRestartProds.length === 20,
+    `Expected 20 products recovered after localStorage wipe + cold restart, got ${afterColdRestartProds.length}`
+  );
+
+  results.push({
+    id: 11,
+    name: 'Cold service restart never wipes persisted IndexedDB stock',
+    passed: true,
+    details: `Verified saveTableSnapshotsToIndexedDB rejects unguarded empty array overwrites and cold restart recovers all 20 products even when localStorage is cleared.`,
+  });
+
+  // =========================================================================
+  // TEST 12: Multi-business shared product ID (101) & barcode SKU isolation
+  // =========================================================================
+  const BIZ_TWO_ID = '2';
+  runSql(
+    `INSERT INTO businesses (id, name, owner, email, currency, tax_rate, created_at) VALUES ('${BIZ_TWO_ID}', 'Second Shop Ltd', 'Bob Banda', 'bob@secondshop.co.zm', 'K', 16, '${new Date().toISOString()}')`,
+    'Test 12: Seed second business'
+  );
+  rehydrateAlasqlFromRecords(
+    {
+      products: [
+        {
+          id: 101,
+          name: 'Biz1 Cola',
+          sku: 'BARCODE-888',
+          category: 'Drinks',
+          price: 15,
+          cost: 8,
+          stock: 40,
+          business_id: TEST_BIZ_ID,
+          store_id: 'main',
+        },
+      ],
+      store_products: [
+        {
+          id: 'sp_101_main',
+          product_id: 101,
+          store_id: 'main',
+          stock: 40,
+          price: 15,
+          business_id: TEST_BIZ_ID,
+        },
+      ],
+    },
+    { businessId: TEST_BIZ_ID, preserveOtherBusinesses: true }
+  );
+  rehydrateAlasqlFromRecords(
+    {
+      products: [
+        {
+          id: 101,
+          name: 'Biz2 Cola',
+          sku: 'BARCODE-888',
+          category: 'Drinks',
+          price: 18,
+          cost: 10,
+          stock: 75,
+          business_id: BIZ_TWO_ID,
+          store_id: 'main',
+        },
+      ],
+      store_products: [
+        {
+          id: 'sp_101_main',
+          product_id: 101,
+          store_id: 'main',
+          stock: 75,
+          price: 18,
+          business_id: BIZ_TWO_ID,
+        },
+      ],
+    },
+    { businessId: BIZ_TWO_ID, preserveOtherBusinesses: true }
+  );
+
+  const biz1P101 = (runSql(`SELECT * FROM products WHERE id = 101 AND business_id = '${TEST_BIZ_ID}'`).data || [])[0];
+  const biz2P101 = (runSql(`SELECT * FROM products WHERE id = 101 AND business_id = '${BIZ_TWO_ID}'`).data || [])[0];
+  const biz1Sp101 = (runSql(`SELECT * FROM store_products WHERE product_id = 101 AND business_id = '${TEST_BIZ_ID}'`).data || [])[0];
+  const biz2Sp101 = (runSql(`SELECT * FROM store_products WHERE product_id = 101 AND business_id = '${BIZ_TWO_ID}'`).data || [])[0];
+
+  assert(biz1P101 && Number(biz1P101.stock) === 40, `Biz 1 product 101 stock must stay 40 (got ${biz1P101?.stock})`);
+  assert(biz2P101 && Number(biz2P101.stock) === 75, `Biz 2 product 101 stock must stay 75 (got ${biz2P101?.stock})`);
+  assert(biz1Sp101 && Number(biz1Sp101.stock) === 40, `Biz 1 branch stock sp_101_main must stay 40 (got ${biz1Sp101?.stock})`);
+  assert(biz2Sp101 && Number(biz2Sp101.stock) === 75, `Biz 2 branch stock sp_101_main must stay 75 (got ${biz2Sp101?.stock})`);
+
+  results.push({
+    id: 12,
+    name: 'Multi-business shared product ID & barcode SKU isolation on rehydration',
+    passed: true,
+    details: `Businesses '${TEST_BIZ_ID}' (stock=40) and '${BIZ_TWO_ID}' (stock=75) both held product id=101, sku='BARCODE-888', and store_products id='sp_101_main' without dropping or overwriting each other's stock.`,
+  });
+
+  // =========================================================================
+  // TEST 13: Never silently replace existing stock quantities with zero or empty values
+  // =========================================================================
+  assert(parseExplicitStockQuantity('') === null, 'Blank string stock must parse as null, never 0');
+  assert(parseExplicitStockQuantity(undefined) === null, 'Undefined stock must parse as null, never 0');
+  assert(parseExplicitStockQuantity(null) === null, 'Null stock must parse as null, never 0');
+  assert(parseExplicitStockQuantity(NaN) === null, 'NaN stock must parse as null, never 0');
+  assert(parseExplicitStockQuantity('0') === 0, 'Explicit "0" string must parse as 0');
+
+  // Protected resolver rejects empty or unverified zero over existing positive stock (40)
+  const guardBlank = resolveProtectedStockQuantity({
+    businessId: TEST_BIZ_ID,
+    tableName: 'products',
+    recordId: 101,
+    incomingStock: '',
+    existingStock: 40,
+  });
+  const guardSilentZero = resolveProtectedStockQuantity({
+    businessId: TEST_BIZ_ID,
+    tableName: 'products',
+    recordId: 101,
+    incomingStock: 0,
+    existingStock: 40,
+  });
+  assert(guardBlank === 40, `Empty stock must preserve existing stock 40 (got ${guardBlank})`);
+  assert(guardSilentZero === 40, `Unverified zero stock must preserve existing stock 40 (got ${guardSilentZero})`);
+
+  // Remote merge with missing/empty or unverified zero stock must NOT zero out local stock 40
+  const mergeEmptyAndZero = mergeRemoteRecordsWithConflictProtection({
+    tableName: 'products',
+    businessId: TEST_BIZ_ID,
+    localRows: [
+      { id: 101, name: 'Biz1 Cola', stock: 40, business_id: TEST_BIZ_ID, version: 2, updated_at: '2026-12-08T10:00:00.000Z', sync_status: 'SYNCED' },
+      { id: 102, name: 'Biz1 Juice', stock: 25, business_id: TEST_BIZ_ID, version: 2, updated_at: '2026-12-08T10:00:00.000Z', sync_status: 'SYNCED' },
+    ],
+    remoteRows: [
+      { id: 101, name: 'Biz1 Cola', stock: '', business_id: TEST_BIZ_ID, version: 2, updated_at: '2026-12-08T10:00:00.000Z' },
+      { id: 102, name: 'Biz1 Juice', stock: 0, business_id: TEST_BIZ_ID, version: 2, updated_at: '1970-01-01T00:00:00.000Z' },
+    ],
+  });
+  const m101 = mergeEmptyAndZero.mergedRows.find((r) => Number(r.id) === 101);
+  const m102 = mergeEmptyAndZero.mergedRows.find((r) => Number(r.id) === 102);
+  assert(Number(m101?.stock) === 40, `Remote empty stock must never overwrite existing 40 (got ${m101?.stock})`);
+  assert(Number(m102?.stock) === 25, `Unverified remote zero stock must never overwrite existing 25 (got ${m102?.stock})`);
+
+  // Rehydration with silent zero or empty stock must preserve existing positive stock in AlaSQL
+  rehydrateAlasqlFromRecords(
+    {
+      products: [
+        { id: 101, name: 'Biz1 Cola', sku: 'BARCODE-888', category: 'Drinks', price: 15, cost: 8, stock: 0, business_id: TEST_BIZ_ID, store_id: 'main' },
+      ],
+      store_products: [
+        { id: 'sp_101_main', product_id: 101, store_id: 'main', stock: '', price: 15, business_id: TEST_BIZ_ID },
+      ],
+    },
+    { businessId: TEST_BIZ_ID, preserveOtherBusinesses: true }
+  );
+  const afterSilentZeroRehydrateProd = (runSql(`SELECT stock FROM products WHERE id = 101 AND business_id = '${TEST_BIZ_ID}'`).data || [])[0];
+  const afterBlankRehydrateSp = (runSql(`SELECT stock FROM store_products WHERE product_id = 101 AND business_id = '${TEST_BIZ_ID}'`).data || [])[0];
+  assert(Number(afterSilentZeroRehydrateProd?.stock) === 40, `Silent zero rehydrate must keep product 101 stock at 40 (got ${afterSilentZeroRehydrateProd?.stock})`);
+  assert(Number(afterBlankRehydrateSp?.stock) === 40, `Empty stock rehydrate must keep sp_101_main stock at 40 (got ${afterBlankRehydrateSp?.stock})`);
+
+  results.push({
+    id: 13,
+    name: 'Never silently replace existing stock quantities with zero or empty values',
+    passed: true,
+    details: `Verified empty, null, undefined, NaN, and unverified 0 stock values are blocked across parser, conflict merge, IndexedDB snapshots, and AlaSQL rehydration while preserving existing stock (40, 25).`,
+  });
+
+  // =========================================================================
+  // TEST 14: Explicit stock depletion to 0 (e.g. POS sale/stocktake) IS allowed cleanly
+  // =========================================================================
+  runSql(
+    `UPDATE store_products SET stock = 0 WHERE product_id = 101 AND store_id = 'main' AND business_id = '${TEST_BIZ_ID}'`,
+    'Test 14: Explicit stocktake / last-unit sale to 0'
+  );
+  runSql(
+    `UPDATE products SET stock = 0 WHERE id = 101 AND business_id = '${TEST_BIZ_ID}'`,
+    'Test 14: Explicit total stock depletion to 0'
+  );
+  const afterExplicitZeroProd = (runSql(`SELECT stock FROM products WHERE id = 101 AND business_id = '${TEST_BIZ_ID}'`).data || [])[0];
+  const resolvedExplicitZero = resolveProtectedStockQuantity({
+    businessId: TEST_BIZ_ID,
+    tableName: 'products',
+    recordId: 101,
+    incomingStock: 0,
+    existingStock: 40,
+  });
+  assert(Number(afterExplicitZeroProd?.stock) === 0, `Explicit SQL stock=0 update must succeed (got ${afterExplicitZeroProd?.stock})`);
+  assert(resolvedExplicitZero === 0, `Explicitly recorded zero-stock mutation must be allowed to sync 0 to Firestore (got ${resolvedExplicitZero})`);
+
+  results.push({
+    id: 14,
+    name: 'Explicit zero-stock sales/stocktakes remain authorized while silent zeroing is blocked',
+    passed: true,
+    details: `Verified explicit SQL UPDATE SET stock = 0 sets local stock to 0 and authorizes Firestore sync to write 0 cleanly.`,
+  });
+
   console.log('\n================================================================================');
-  console.log('ZERO DATA LOSS & OFFLINE-FIRST SYNCHRONISATION — 10/10 TESTS PASSED');
+  console.log(`ZERO DATA LOSS & OFFLINE-FIRST SYNCHRONISATION — ${results.length}/${results.length} TESTS PASSED`);
   console.log('================================================================================');
   for (const r of results) {
     console.log(`[PASS] Test ${r.id}: ${r.name}`);

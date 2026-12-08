@@ -9,6 +9,9 @@ interface AndroidShellProps {
   showSqlSplit: boolean;
   setShowSqlSplit: (show: boolean) => void;
   storeName: string;
+  printerLinked?: boolean;
+  printerName?: string;
+  onOpenPrinterSettings?: () => void;
 }
 
 export default function AndroidShell({
@@ -18,6 +21,9 @@ export default function AndroidShell({
   showSqlSplit,
   setShowSqlSplit,
   storeName,
+  printerLinked = false,
+  printerName = '',
+  onOpenPrinterSettings,
 }: AndroidShellProps) {
   const [timeStr, setTimeStr] = useState('');
   const [batteryLevel, setBatteryLevel] = useState(98);
@@ -151,10 +157,28 @@ export default function AndroidShell({
 
             {/* Right Status Indicators: Wifi, Battery, Peripheral Indicators */}
             <div className="flex items-center gap-2 text-[10px]">
-              <div className="flex items-center gap-1.5 text-slate-400 mr-2 border-r border-slate-800 pr-2">
-                <Printer size={11} className={`${activeTab === 'billing' ? 'text-indigo-300' : 'text-slate-500'}`} title="POS Thermal Printer Ready" />
-                <span className="text-[9px] hidden md:inline font-mono text-slate-500">PRNT.OK</span>
-              </div>
+              <button
+                type="button"
+                onClick={() => onOpenPrinterSettings?.()}
+                className="flex items-center gap-1.5 text-slate-400 hover:text-white mr-2 border-r border-slate-800 pr-2 cursor-pointer transition-colors"
+                title={
+                  printerLinked && printerName
+                    ? `Linked Printer: ${printerName} (Tap to configure)`
+                    : 'No Printer Linked (Tap to link Bluetooth printer)'
+                }
+              >
+                <Printer
+                  size={12}
+                  className={
+                    printerLinked
+                      ? 'text-emerald-400'
+                      : 'text-amber-400'
+                  }
+                />
+                <span className={`text-[9px] hidden md:inline font-mono ${printerLinked ? 'text-emerald-400 font-bold' : 'text-amber-400'}`}>
+                  {printerLinked ? 'PRNT.LINKED' : 'LINK PRNT'}
+                </span>
+              </button>
               <Wifi size={12} className="text-slate-300" />
               <div className="flex items-center gap-0.5" title={`${batteryLevel}% charging`}>
                 <span className="text-[9px] mr-1">{batteryLevel}%</span>

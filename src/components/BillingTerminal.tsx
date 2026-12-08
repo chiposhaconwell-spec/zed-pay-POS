@@ -39,9 +39,12 @@ import {
   UserX,
   AlertTriangle,
   Zap,
-  Bluetooth
+  Bluetooth,
+  Flashlight,
+  ExternalLink,
+  Plus
 } from 'lucide-react';
-import { runSql, getCentralBranches, persistTablesToStorage, triggerLoanSweep, upsertCustomerSync, logEmployeeAudit, syncAllAccountingSystems, pullDatabaseFromServer, pushDatabaseToServer, toLocalDateKey, resolvePaymentMethodBucket, getCustomPaymentMethods, getMobileMoneyOptions, resolveSplitMobileProvider, calculateLoyaltyPoints, isWalkInCustomerName, getActiveBusinessId, getActiveStoreId, sqlEsc, hasSaleAlreadyBeenProcessed } from '../db';
+import { runSql, getCentralBranches, persistTablesToStorage, triggerLoanSweep, upsertCustomerSync, logEmployeeAudit, syncAllAccountingSystems, pullDatabaseFromServer, pushDatabaseToServer, toLocalDateKey, resolvePaymentMethodBucket, getCustomPaymentMethods, getMobileMoneyOptions, resolveSplitMobileProvider, calculateLoyaltyPoints, isWalkInCustomerName, getActiveBusinessId, getActiveStoreId, sqlEsc, hasSaleAlreadyBeenProcessed, resolveKnownProductImage } from '../db';
 import { Product, Customer, StoreSettings, CustomPaymentMethod } from '../types';
 import {
   UserPermissions,
@@ -52,7 +55,7 @@ import {
   normalizeRole,
 } from '../permissions';
 import { motion, AnimatePresence } from 'motion/react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { jsPDF } from 'jspdf';
 import { exportAndSharePdf, safeSystemPrint, dispatchPdfToWhatsApp, sharePdfFileDirectly, WhatsAppPdfDispatchResult } from '../androidUtils';
 import { getTransportSecurityStatus, signInWithEmailPasswordAccount, restoreFromCloud, syncSaleToFirestoreOfflineSafe, syncRefundToFirestoreAndMirror, syncCashUpToFirestoreAndMirror, flushPendingFinalizedTxMirrors, triggerAutoFirebaseBackup } from '../firebase';
@@ -66,9 +69,17 @@ import {
   sendEscPosToHardwarePrinter,
   getSelectedPrinterMetadata,
   saveSelectedPrinterMetadata,
+  loadGadgetPrinterConfig,
+  saveGadgetPrinterConfig,
+  getCachedWebBluetoothChar,
   formatHardwarePrinterValue,
   isNativeAndroidPlatform,
+  isAndroidMobileBrowser,
+  isBluetoothBlockedByPermissionsPolicy,
+  getStandaloneAppUrl,
+  addManualBluetoothPrinterOnGadget,
   PairedBluetoothPrinter,
+  GadgetPrinterConfig,
 } from '../services/bluetoothPrinterService';
 
 const DEFAULT_COMPANY_LOGO = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'><rect width='120' height='120' rx='28' fill='%233730A3'/><path d='M60 22 L92 38 L92 70 C92 86 60 96 60 96 C60 96 28 88 28 72 L28 38 Z' fill='none' stroke='white' stroke-width='6' stroke-linejoin='round'/><path d='M44 58 L56 70 L78 48' fill='none' stroke='white' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/></svg>";
@@ -88,6 +99,7 @@ interface BillingTerminalProps {
   isRestrictedPosMode?: boolean;
   onLockSwitchCashier?: () => void;
   onRequestAdminAccess?: () => void;
+  onOpenPrinterSettings?: () => void;
 }
 
 interface CartItem {
@@ -127,6 +139,7 @@ export default function BillingTerminal({
   onUserRoleChange,
   activeShift = null,
   isRestrictedPosMode = false,
+  onOpenPrinterSettings,
 }: BillingTerminalProps) {
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -190,9 +203,15 @@ export default function BillingTerminal({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [availableCameras, setAvailableCameras] = useState<any[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
-  const [lastScanCode, setLastScanCode] = useState('');
-  const [lastScanTime, setLastScanTime] = useState(0);
   const [scanningMessage, setScanningMessage] = useState<string | null>(null);
+  const [scannerTorchSupported, setScannerTorchSupported] = useState<boolean>(false);
+  const [scannerTorchOn, setScannerTorchOn] = useState<boolean>(false);
+  const [scannerZoomRange, setScannerZoomRange] = useState<{ min: number; max: number; step: number } | null>(null);
+  const [scannerZoom, setScannerZoom] = useState<number>(1);
+  const [scannerFocusPulse, setScannerFocusPulse] = useState<boolean>(false);
+  const activeQrScannerRef = React.useRef<Html5Qrcode | null>(null);
+  const activeScanLockRef = React.useRef<{ code: string; lastSeenAt: number } | null>(null);
+  const scanToastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Network simulation and local offline queue
   const [isDeviceOnline, setIsDeviceOnline] = useState<boolean>(() => {
@@ -301,8 +320,21 @@ export default function BillingTerminal({
                   `Sync: Post quick sales transaction lines`
                 );
                 if (item.product.is_service !== 1) {
-                  runSql(`UPDATE store_products SET stock = stock - ${item.quantity} WHERE product_id = ${item.product.id} AND store_id = '${sqlEsc(trxStoreId)}'`, `Sync: Decrement quicksale stock unit`);
-                  runSql(`UPDATE products SET stock = stock - ${item.quantity} WHERE id = ${item.product.id}`, 'Sync: Decrement quicksale baseline stock');
+                  const spBizFilter = trxBizId ? ` AND business_id = '${sqlEsc(trxBizId)}'` : '';
+                  const checkQsOverride = runSql(
+                    `SELECT id FROM store_products WHERE product_id = ${item.product.id} AND store_id = '${sqlEsc(trxStoreId)}'${spBizFilter}`,
+                    'Sync: Verify quicksale branch stock',
+                    true
+                  );
+                  if (checkQsOverride.success && Array.isArray(checkQsOverride.data) && checkQsOverride.data.length > 0) {
+                    runSql(`UPDATE store_products SET stock = stock - ${item.quantity} WHERE product_id = ${item.product.id} AND store_id = '${sqlEsc(trxStoreId)}'${spBizFilter}`, `Sync: Decrement quicksale stock unit`);
+                  } else {
+                    runSql(
+                      `INSERT INTO store_products (id, product_id, store_id, stock, price, business_id) VALUES ('sp_${item.product.id}_${sqlEsc(trxStoreId)}', ${item.product.id}, '${sqlEsc(trxStoreId)}', ${Math.max(0, Number(item.product.stock || 0) - item.quantity)}, ${Number(item.product.price || 0)}, '${sqlEsc(trxBizId)}')`,
+                      'Sync: Provision quicksale branch stock row'
+                    );
+                  }
+                  runSql(`UPDATE products SET stock = stock - ${item.quantity} WHERE id = ${item.product.id}${spBizFilter}`, 'Sync: Decrement quicksale baseline stock');
                 }
               });
               try {
@@ -336,6 +368,22 @@ export default function BillingTerminal({
                 quantity: it.quantity,
                 unitPrice: it.product.price,
               })),
+              updatedProducts: (trx.items || [])
+                .filter((it) => it.product.is_service !== 1)
+                .map((it) => ({
+                  id: it.product.id,
+                  name: it.product.name,
+                  description: it.product.description,
+                  sku: it.product.sku,
+                  category: it.product.category,
+                  price: it.product.price,
+                  cost: it.product.cost,
+                  stock: Math.max(0, Number(it.product.stock || 0) - it.quantity),
+                  imageUrl: it.product.imageUrl,
+                  is_service: it.product.is_service,
+                  batch_number: it.product.batch_number,
+                  expiry_date: it.product.expiry_date,
+                })),
             });
             try {
               await FiscalService.submitInvoice({
@@ -642,35 +690,82 @@ export default function BillingTerminal({
     }
   };
 
-  const handleOnScanSuccess = (decodedText: string) => {
-    const now = Date.now();
-    // 1.5s rate-limiting cooldown per code to avoid spam/double-trigger on the same scanner sweep
-    if (decodedText === lastScanCode && now - lastScanTime < 1500) {
-      return;
+  const showScanToast = (msg: string) => {
+    setScanningMessage(msg);
+    if (scanToastTimerRef.current) {
+      clearTimeout(scanToastTimerRef.current);
     }
-    setLastScanCode(decodedText);
-    setLastScanTime(now);
+    scanToastTimerRef.current = setTimeout(() => {
+      setScanningMessage(null);
+    }, 3000);
+  };
 
-    const match = productsRef.current.find(p => 
-      p.sku.toLowerCase() === decodedText.toLowerCase() || 
-      p.id.toString() === decodedText.toLowerCase()
-    );
+  const handleOnScanSuccess = (decodedText: string, isManualTrigger = false) => {
+    const cleanCode = String(decodedText || '').trim();
+    if (!cleanCode) return;
+
+    const now = Date.now();
+    const normalizedCode = cleanCode.toLowerCase();
+    const compactCode = normalizedCode.replace(/[\s\-_]+/g, '');
+    const strippedLeadingZeros = compactCode.replace(/^0+/, '');
+
+    if (!isManualTrigger) {
+      const lock = activeScanLockRef.current;
+      // High-sensitivity pass-through detection:
+      // While the same barcode remains continuously in front of the camera (< 320ms gap), count once.
+      // Moving the item away (>= 320ms) or scanning another product immediately arms the next +1 scan.
+      if (lock && lock.code === compactCode && now - lock.lastSeenAt < 320) {
+        lock.lastSeenAt = now;
+        return;
+      }
+      activeScanLockRef.current = { code: compactCode, lastSeenAt: now };
+    }
+
+    const match = productsRef.current.find((p) => {
+      const pSku = (p.sku || '').trim().toLowerCase();
+      if (!pSku && p.id.toString() !== normalizedCode) return false;
+      if (pSku === normalizedCode || p.id.toString() === normalizedCode) return true;
+      const compactSku = pSku.replace(/[\s\-_]+/g, '');
+      if (compactSku === compactCode) return true;
+      // Handle EAN-13 / UPC-A leading-zero equivalence (e.g. 0890120705541 <-> 890120705541)
+      if (
+        strippedLeadingZeros.length >= 6 &&
+        /^\d+$/.test(compactSku) &&
+        /^\d+$/.test(compactCode) &&
+        compactSku.replace(/^0+/, '') === strippedLeadingZeros
+      ) {
+        return true;
+      }
+      return false;
+    });
 
     if (match) {
-      if (match.stock <= 0) {
-        setScanningMessage(`🛑 Out of Stock: Cannot add "${match.name}"`);
-        setTimeout(() => setScanningMessage(null), 3000);
+      if (match.is_service !== 1 && match.stock <= 0) {
+        showScanToast(`🛑 Out of Stock: Cannot add "${match.name}"`);
         return;
       }
       playBeep();
-      addToCart(match);
-      setScanningMessage(`✅ [SCANNED] Added "${match.name}" (SKU: ${match.sku}) to basket!`);
-      setTimeout(() => setScanningMessage(null), 3000);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try { navigator.vibrate(40); } catch {}
+      }
+      addToCartRef.current(match);
+      showScanToast(`✅ +1 "${match.name}" (SKU: ${match.sku}) added to basket! Rescan to add another.`);
     } else {
-      setScanningMessage(`❓ Unrecognized Code: "${decodedText}"`);
-      setTimeout(() => setScanningMessage(null), 3000);
+      showScanToast(`❓ Unrecognized Code: "${cleanCode}"`);
     }
   };
+
+  const handleOnScanFrameMiss = () => {
+    const lock = activeScanLockRef.current;
+    if (lock && Date.now() - lock.lastSeenAt >= 320) {
+      activeScanLockRef.current = null;
+    }
+  };
+
+  const handleOnScanSuccessRef = React.useRef(handleOnScanSuccess);
+  handleOnScanSuccessRef.current = handleOnScanSuccess;
+  const handleOnScanFrameMissRef = React.useRef(handleOnScanFrameMiss);
+  handleOnScanFrameMissRef.current = handleOnScanFrameMiss;
 
   // Bluetooth print simulation and hardware connection states
   const [isBtPrinting, setIsBtPrinting] = useState(false);
@@ -683,9 +778,31 @@ export default function BillingTerminal({
   const [selectedGadgetBtPrinter, setSelectedGadgetBtPrinter] = useState<PairedBluetoothPrinter | null>(null);
   const [bluetoothStatus, setBluetoothStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
   const [bluetoothErrorMessage, setBluetoothErrorMessage] = useState<string>('');
+  const [btBlockedByPolicy, setBtBlockedByPolicy] = useState<boolean>(() => isBluetoothBlockedByPermissionsPolicy());
+  const [manualTerminalBtName, setManualTerminalBtName] = useState<string>('');
+  const [manualTerminalBtAddr, setManualTerminalBtAddr] = useState<string>('');
   const [showBluetoothPanel, setShowBluetoothPanel] = useState<boolean>(false);
   const [btEscPosHex, setBtEscPosHex] = useState<string>('');
   const [btEscPosText, setBtEscPosText] = useState<string>('');
+  const [gadgetPrinterConfig, setGadgetPrinterConfig] = useState<GadgetPrinterConfig | null>(() => loadGadgetPrinterConfig());
+  const [receiptPrintFeedback, setReceiptPrintFeedback] = useState<{
+    state: 'idle' | 'printing' | 'success' | 'warning' | 'error';
+    message: string;
+    showLinkAction?: boolean;
+  }>({ state: 'idle', message: '' });
+
+  useEffect(() => {
+    const syncPrinterConfig = () => {
+      setGadgetPrinterConfig(loadGadgetPrinterConfig());
+    };
+    syncPrinterConfig();
+    window.addEventListener('pos_printer_updated', syncPrinterConfig);
+    window.addEventListener('storage', syncPrinterConfig);
+    return () => {
+      window.removeEventListener('pos_printer_updated', syncPrinterConfig);
+      window.removeEventListener('storage', syncPrinterConfig);
+    };
+  }, [settings.printerName, settings.printerInterface, settings.printerStatus, settings.autoPrintReceipt]);
 
   // WhatsApp PDF dispatch state
   const [whatsappPhone, setWhatsappPhone] = useState('');
@@ -901,16 +1018,19 @@ export default function BillingTerminal({
   // Sync state with SQL database (strictly separated by activeBusiness and activeStore)
   const refreshDbData = () => {
     const activeBizId = getActiveBusinessId();
+    const effectiveStore = activeStore || getActiveStoreId(undefined, activeBizId);
+    const effectiveStoreNorm = String(effectiveStore || '').trim().toLowerCase();
     const bizWhere = activeBizId ? ` WHERE business_id = '${sqlEsc(activeBizId)}'` : '';
     const spAllRes = runSql(`SELECT product_id, store_id, stock, price FROM store_products${bizWhere}`, 'Register: Check branch stock map', true);
     const spList = (spAllRes.success && Array.isArray(spAllRes.data)) ? spAllRes.data : [];
-    const prodResult = runSql(`SELECT * FROM products${bizWhere}`, `Register: Retrieve product listings for store [${(activeStore || 'MAIN').toUpperCase()}]`);
+    const prodResult = runSql(`SELECT * FROM products${bizWhere}`, `Register: Retrieve product listings for store [${(effectiveStore || 'MAIN').toUpperCase()}]`);
     if (prodResult.success && Array.isArray(prodResult.data)) {
       const branchProds = prodResult.data.map((p: any) => {
-        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id) === String(activeStore));
+        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id || '').trim().toLowerCase() === effectiveStoreNorm);
         const hasAnyBranchRecord = spList.some((sp: any) => Number(sp.product_id) === Number(p.id));
         return {
           ...p,
+          imageUrl: resolveKnownProductImage(activeBizId, p.id, p.imageUrl),
           price: override !== undefined ? Number(override.price) : Number(p.price || 0),
           stock: override !== undefined ? Number(override.stock) : (hasAnyBranchRecord ? 0 : Number(p.stock || 0))
         };
@@ -1174,29 +1294,42 @@ export default function BillingTerminal({
     }
 
     // 2. Load order items to restore stock
+    const refundBizId = getActiveBusinessId(inv.business_id);
+    const refundBizMatch = refundBizId ? ` AND business_id = '${sqlEsc(refundBizId)}'` : '';
     const itemRes = runSql(`
-      SELECT oi.*, p.name AS product_name, p.is_service
+      SELECT oi.*, p.name AS product_name, p.is_service, p.price AS catalog_price
       FROM order_items oi
-      LEFT JOIN products p ON oi.productId = p.id
-      WHERE oi.orderId = '${inv.id}'
+      LEFT JOIN products p ON oi.productId = p.id${refundBizId ? ` AND p.business_id = '${sqlEsc(refundBizId)}'` : ''}
+      WHERE oi.orderId = '${sqlEsc(inv.id)}'${refundBizId ? ` AND oi.business_id = '${sqlEsc(refundBizId)}'` : ''}
     `, 'Refund: Fetch order lines for stock restore');
 
-    const refundStore = inv.store_id || activeStore;
+    const refundStore = inv.store_id || activeStore || getActiveStoreId(undefined, refundBizId);
     if (itemRes.success && Array.isArray(itemRes.data)) {
       itemRes.data.forEach((item: any) => {
         if (item.is_service !== 1) {
-          // Increment store specific stock
-          runSql(`
-            UPDATE store_products 
-            SET stock = stock + ${item.quantity} 
-            WHERE product_id = ${item.productId} AND store_id = '${refundStore}'
-          `, `Refund: Restore ${item.quantity} units to branch ${refundStore}`);
+          const spCheck = runSql(
+            `SELECT id FROM store_products WHERE product_id = ${item.productId} AND store_id = '${sqlEsc(refundStore)}'${refundBizMatch}`,
+            'Refund: Check branch stock row',
+            true
+          );
+          if (spCheck.success && Array.isArray(spCheck.data) && spCheck.data.length > 0) {
+            runSql(`
+              UPDATE store_products 
+              SET stock = stock + ${item.quantity} 
+              WHERE product_id = ${item.productId} AND store_id = '${sqlEsc(refundStore)}'${refundBizMatch}
+            `, `Refund: Restore ${item.quantity} units to branch ${refundStore}`);
+          } else {
+            runSql(`
+              INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
+              VALUES ('sp_${item.productId}_${sqlEsc(refundStore)}', ${item.productId}, '${sqlEsc(refundStore)}', ${item.quantity}, ${Number(item.unitPrice || item.catalog_price || 0)}, '${sqlEsc(refundBizId)}')
+            `, `Refund: Create branch stock row for ${refundStore}`);
+          }
 
-          // Increment global stock fallback
+          // Increment global stock fallback scoped by business_id
           runSql(`
             UPDATE products 
             SET stock = stock + ${item.quantity} 
-            WHERE id = ${item.productId}
+            WHERE id = ${item.productId}${refundBizMatch}
           `, `Refund: Restore ${item.quantity} units to global product database`);
         }
       });
@@ -1207,7 +1340,6 @@ export default function BillingTerminal({
     syncAllAccountingSystems(`POS Refund #${inv.id}`);
 
     // Mirror finalized refund to Firestore + Central SQL reporting
-    const refundBizId = getActiveBusinessId(inv.business_id);
     if (refundBizId) {
       syncRefundToFirestoreAndMirror({
         businessId: refundBizId,
@@ -1295,14 +1427,115 @@ export default function BillingTerminal({
     setSupervisorNameInput('');
   }, [activeStore, activeShift]);
 
-  // Trigger real QR Code scanner using html5-qrcode
+  // Trigger real QR/Barcode scanner using html5-qrcode + multi-scale native BarcodeDetector distance boost
   useEffect(() => {
     let qrScanner: Html5Qrcode | null = null;
     let isActive = true;
+    let distanceLoopTimer: ReturnType<typeof setTimeout> | null = null;
 
     if (isCamerActive) {
+      activeScanLockRef.current = null;
       setCameraError(null);
       setScanningMessage(null);
+      setScannerTorchSupported(false);
+      setScannerTorchOn(false);
+      setScannerZoomRange(null);
+      setScannerZoom(1);
+
+      const retailFormats = [
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E,
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.CODE_93,
+        Html5QrcodeSupportedFormats.ITF,
+        Html5QrcodeSupportedFormats.CODABAR,
+        Html5QrcodeSupportedFormats.QR_CODE,
+        Html5QrcodeSupportedFormats.DATA_MATRIX,
+        Html5QrcodeSupportedFormats.PDF_417,
+      ];
+
+      const startDistanceBoosterLoop = () => {
+        const NativeBarcodeDetector = (window as any)?.BarcodeDetector;
+        if (typeof NativeBarcodeDetector !== 'function') return;
+
+        let detector: any = null;
+        try {
+          detector = new NativeBarcodeDetector({
+            formats: [
+              'ean_13',
+              'ean_8',
+              'upc_a',
+              'upc_e',
+              'code_128',
+              'code_39',
+              'code_93',
+              'itf',
+              'codabar',
+              'qr_code',
+              'data_matrix',
+              'pdf417',
+            ],
+          });
+        } catch {
+          try {
+            detector = new NativeBarcodeDetector();
+          } catch {
+            return;
+          }
+        }
+
+        const cropCanvas = document.createElement('canvas');
+        const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: false });
+        let cycle = 0;
+
+        const runPass = async () => {
+          if (!isActive) return;
+          try {
+            const video = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
+            if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+              // Pass A: Full native HD sensor frame
+              let results = await detector.detect(video).catch(() => []);
+              let rawValue = results?.[0]?.rawValue;
+
+              // Pass B: Lossless digital telephoto center crop (2x or 2.8x native sensor pixels) for far barcodes
+              if (!rawValue && cropCtx) {
+                const vw = video.videoWidth;
+                const vh = video.videoHeight;
+                const scaleFactor = cycle % 2 === 0 ? 0.52 : 0.36;
+                const cw = Math.max(240, Math.round(vw * scaleFactor));
+                const ch = Math.max(160, Math.round(vh * scaleFactor));
+                const sx = Math.round((vw - cw) / 2);
+                const sy = Math.round((vh - ch) / 2);
+                if (cropCanvas.width !== cw || cropCanvas.height !== ch) {
+                  cropCanvas.width = cw;
+                  cropCanvas.height = ch;
+                }
+                cropCtx.drawImage(video, sx, sy, cw, ch, 0, 0, cw, ch);
+                results = await detector.detect(cropCanvas).catch(() => []);
+                rawValue = results?.[0]?.rawValue;
+              }
+
+              cycle += 1;
+
+              if (rawValue && isActive) {
+                handleOnScanSuccessRef.current(String(rawValue), false);
+              } else {
+                handleOnScanFrameMissRef.current();
+              }
+            }
+          } catch {
+            // Keep scanning cleanly if a single frame fails
+          }
+          if (isActive) {
+            distanceLoopTimer = setTimeout(runPass, 95);
+          }
+        };
+
+        distanceLoopTimer = setTimeout(runPass, 180);
+      };
 
       const initializeAndStart = async () => {
         try {
@@ -1313,28 +1546,143 @@ export default function BillingTerminal({
             
             let targetCamId = selectedCameraId;
             if (!targetCamId || !cameras.some(c => c.id === targetCamId)) {
-              // Prefer back-facing camera if it's there
-              const backCam = cameras.find(c => c.label.toLowerCase().includes('back')) || cameras[0];
+              // Prefer main back-facing / rear camera (avoid ultra-wide/macro if labeled)
+              const rearCams = cameras.filter(c => /back|rear|environment/i.test(c.label || ''));
+              const backCam =
+                rearCams.find(c => !/wide|ultra|macro|tele|depth/i.test(c.label || '')) ||
+                rearCams[0] ||
+                cameras[cameras.length - 1] ||
+                cameras[0];
               targetCamId = backCam.id;
               setSelectedCameraId(targetCamId);
             }
 
-            qrScanner = new Html5Qrcode("qr-reader");
-            await qrScanner.start(
-              targetCamId,
-              {
-                fps: 10,
-                qrbox: (width, height) => {
-                  const size = Math.min(width, height) * 0.7;
-                  return { width: size, height: size };
+            qrScanner = new Html5Qrcode("qr-reader", {
+              verbose: false,
+              formatsToSupport: retailFormats,
+              useBarCodeDetectorIfSupported: true,
+              experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+            });
+            activeQrScannerRef.current = qrScanner;
+
+            const onDecode = (decodedText: string) => {
+              handleOnScanSuccessRef.current(decodedText, false);
+            };
+            const onMiss = () => {
+              handleOnScanFrameMissRef.current();
+            };
+
+            // Full-frame Full HD 1080p scan at 30 FPS for crisp barcode bars even at a distance
+            try {
+              await qrScanner.start(
+                targetCamId,
+                {
+                  fps: 30,
+                  disableFlip: false,
+                  videoConstraints: {
+                    deviceId: { exact: targetCamId },
+                    width: { ideal: 1920, min: 1280 },
+                    height: { ideal: 1080, min: 720 },
+                    focusMode: 'continuous',
+                  } as MediaTrackConstraints,
                 },
-                aspectRatio: 1.0
-              },
-              (decodedText) => {
-                handleOnScanSuccess(decodedText);
-              },
-              () => {} // silent frame scan diagnostics
-            );
+                onDecode,
+                onMiss
+              );
+            } catch {
+              try {
+                // Fallback 1: 720p HD on selected lens
+                await qrScanner.start(
+                  targetCamId,
+                  {
+                    fps: 25,
+                    disableFlip: false,
+                    videoConstraints: {
+                      deviceId: { exact: targetCamId },
+                      width: { ideal: 1280 },
+                      height: { ideal: 720 },
+                    } as MediaTrackConstraints,
+                  },
+                  onDecode,
+                  onMiss
+                );
+              } catch {
+                // Fallback 2: Standard environment rear camera
+                await qrScanner.start(
+                  targetCamId,
+                  {
+                    fps: 25,
+                    disableFlip: false,
+                    videoConstraints: {
+                      facingMode: 'environment',
+                    } as MediaTrackConstraints,
+                  },
+                  onDecode,
+                  onMiss
+                );
+              }
+            }
+
+            if (!isActive) return;
+
+            // Start multi-scale native BarcodeDetector distance-boost loop
+            startDistanceBoosterLoop();
+
+            // Enable continuous autofocus, probe torch & hardware zoom for distance scanning
+            try {
+              const caps = qrScanner.getRunningTrackCameraCapabilities?.() as any;
+              if (caps?.torchFeature?.()?.isSupported?.()) {
+                setScannerTorchSupported(true);
+              }
+
+              const videoEl = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
+              const videoTrack = (videoEl?.srcObject as MediaStream | null)?.getVideoTracks?.()?.[0];
+              const rawCaps = (videoTrack?.getCapabilities?.() || {}) as any;
+
+              // Detect hardware zoom range and apply a gentle 1.3x distance boost if supported
+              const zoomFeature = caps?.zoomFeature?.();
+              const zoomCap = rawCaps?.zoom;
+              if (zoomFeature?.isSupported?.() || (zoomCap && typeof zoomCap.max === 'number' && zoomCap.max > 1)) {
+                const minZ = typeof zoomCap?.min === 'number' ? zoomCap.min : (zoomFeature?.min?.() ?? 1);
+                const maxZ = typeof zoomCap?.max === 'number' ? zoomCap.max : (zoomFeature?.max?.() ?? 3);
+                const stepZ = typeof zoomCap?.step === 'number' && zoomCap.step > 0 ? zoomCap.step : 0.1;
+                if (maxZ > minZ) {
+                  setScannerZoomRange({ min: minZ, max: Math.min(maxZ, 5), step: stepZ });
+                  const initialZoom = Math.min(maxZ, Math.max(minZ, 1.3));
+                  try {
+                    if (zoomFeature?.isSupported?.()) {
+                      await zoomFeature.apply(initialZoom);
+                    } else if (videoTrack) {
+                      await videoTrack.applyConstraints({ advanced: [{ zoom: initialZoom } as any] });
+                    }
+                    setScannerZoom(Number(initialZoom.toFixed(1)));
+                  } catch {
+                    setScannerZoom(minZ);
+                  }
+                }
+              }
+
+              // Apply continuous focus / exposure / white balance when supported
+              const advancedConstraints: any[] = [];
+              if (!rawCaps?.focusMode || rawCaps.focusMode.includes('continuous')) {
+                advancedConstraints.push({ focusMode: 'continuous' });
+              }
+              if (rawCaps?.exposureMode?.includes?.('continuous')) {
+                advancedConstraints.push({ exposureMode: 'continuous' });
+              }
+              if (rawCaps?.whiteBalanceMode?.includes?.('continuous')) {
+                advancedConstraints.push({ whiteBalanceMode: 'continuous' });
+              }
+              if (advancedConstraints.length > 0) {
+                if (videoTrack) {
+                  await videoTrack.applyConstraints({ advanced: advancedConstraints } as any).catch(() => {});
+                } else if (typeof qrScanner.applyVideoConstraints === 'function') {
+                  await qrScanner.applyVideoConstraints({ advanced: advancedConstraints } as any).catch(() => {});
+                }
+              }
+            } catch {
+              // Ignore optional capability probing errors
+            }
           } else {
             setCameraError("No camera devices found. Please authorize workspace camera permission.");
           }
@@ -1346,19 +1694,95 @@ export default function BillingTerminal({
       };
 
       initializeAndStart();
+    } else {
+      activeScanLockRef.current = null;
+      setScannerTorchSupported(false);
+      setScannerTorchOn(false);
+      setScannerZoomRange(null);
+      setScannerZoom(1);
     }
 
     return () => {
       isActive = false;
+      if (distanceLoopTimer) {
+        clearTimeout(distanceLoopTimer);
+        distanceLoopTimer = null;
+      }
+      activeScanLockRef.current = null;
+      activeQrScannerRef.current = null;
       if (qrScanner) {
         if (qrScanner.isScanning) {
           qrScanner.stop().then(() => {
             qrScanner?.clear();
           }).catch(err => console.error("Scanner stop error:", err));
+        } else {
+          try {
+            qrScanner.clear();
+          } catch {}
         }
       }
     };
   }, [isCamerActive, selectedCameraId]);
+
+  const handleToggleScannerTorch = async () => {
+    const scanner = activeQrScannerRef.current;
+    if (!scanner) return;
+    try {
+      const next = !scannerTorchOn;
+      const caps = scanner.getRunningTrackCameraCapabilities?.() as any;
+      if (caps?.torchFeature?.()?.isSupported?.()) {
+        await caps.torchFeature().apply(next);
+        setScannerTorchOn(next);
+      }
+    } catch {
+      // Ignore torch toggle errors on unsupported devices
+    }
+  };
+
+  const handleSetScannerZoom = async (targetZoom: number) => {
+    if (!scannerZoomRange) return;
+    const clamped = Math.min(scannerZoomRange.max, Math.max(scannerZoomRange.min, targetZoom));
+    const scanner = activeQrScannerRef.current;
+    try {
+      const caps = scanner?.getRunningTrackCameraCapabilities?.() as any;
+      if (caps?.zoomFeature?.()?.isSupported?.()) {
+        await caps.zoomFeature().apply(clamped);
+        setScannerZoom(Number(clamped.toFixed(1)));
+        return;
+      }
+      const videoEl = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
+      const videoTrack = (videoEl?.srcObject as MediaStream | null)?.getVideoTracks?.()?.[0];
+      if (videoTrack) {
+        await videoTrack.applyConstraints({ advanced: [{ zoom: clamped } as any] });
+        setScannerZoom(Number(clamped.toFixed(1)));
+      }
+    } catch {
+      // Ignore zoom apply errors on unsupported devices
+    }
+  };
+
+  const handleTapToRefocusScanner = async () => {
+    setScannerFocusPulse(true);
+    setTimeout(() => setScannerFocusPulse(false), 550);
+    try {
+      const videoEl = document.querySelector('#qr-reader video') as HTMLVideoElement | null;
+      const videoTrack = (videoEl?.srcObject as MediaStream | null)?.getVideoTracks?.()?.[0];
+      if (!videoTrack) return;
+      const caps = (videoTrack.getCapabilities?.() || {}) as any;
+      if (caps?.focusMode?.includes?.('single-shot')) {
+        await videoTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' } as any] }).catch(() => {});
+        setTimeout(() => {
+          if (caps?.focusMode?.includes?.('continuous')) {
+            videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] }).catch(() => {});
+          }
+        }, 450);
+      } else if (caps?.focusMode?.includes?.('continuous')) {
+        await videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] }).catch(() => {});
+      }
+    } catch {
+      // Ignore refocus errors on cameras without manual focus API
+    }
+  };
 
   const handleTriggerQRScanner = () => {
     setIsCameraActive(prev => !prev);
@@ -1487,6 +1911,7 @@ export default function BillingTerminal({
       const res = await listPairedBluetoothDevicesOnGadget();
       setPairedGadgetBtList(res.devices);
       setBtListNotice(res.notice || '');
+      setBtBlockedByPolicy(Boolean(res.bluetoothBlockedByPolicy));
 
       const meta = getSelectedPrinterMetadata(getActiveBusinessId());
       const configuredName = settings.printerName || meta?.optionValue || meta?.name || '';
@@ -1500,7 +1925,8 @@ export default function BillingTerminal({
         );
         if (matched) {
           setSelectedGadgetBtPrinter(matched);
-          if (isNativeAndroidPlatform()) {
+          if (isNativeAndroidPlatform() || matched.transport === 'rawbt' || matched.source === 'manual_registered') {
+            setPairedBluetoothDevice({ id: matched.address, name: matched.name });
             setBluetoothStatus('connected');
           }
         }
@@ -1523,7 +1949,33 @@ export default function BillingTerminal({
     setSelectedGadgetBtPrinter(printer);
     saveSelectedPrinterMetadata(getActiveBusinessId(), printer);
 
-    if (isNativeAndroidPlatform()) {
+    const nextInterface =
+      printer.transport === 'rawbt'
+        ? 'Android RawBT Bluetooth Bridge (ESC/POS)'
+        : printer.transport === 'classic'
+          ? 'Bluetooth Classic (SPP / RFCOMM)'
+          : 'Bluetooth Low Energy (BLE)';
+    const nextCfg: GadgetPrinterConfig = {
+      printerName: formatHardwarePrinterValue(printer),
+      printerInterface: nextInterface,
+      printerStatus: 'Linked',
+      autoPrintReceipt: gadgetPrinterConfig ? gadgetPrinterConfig.autoPrintReceipt : (settings.autoPrintReceipt !== false),
+      paperWidth: gadgetPrinterConfig?.paperWidth || settings.paperWidth || '58mm',
+      deviceId: printer.id,
+      deviceAddress: printer.address,
+      transport: printer.transport,
+    };
+    saveGadgetPrinterConfig(nextCfg);
+    setGadgetPrinterConfig(nextCfg);
+    try {
+      window.dispatchEvent(new CustomEvent('pos_printer_updated', { detail: nextCfg }));
+    } catch {}
+
+    if (
+      isNativeAndroidPlatform() ||
+      printer.transport === 'rawbt' ||
+      (printer.source === 'manual_registered' && (btBlockedByPolicy || isBluetoothBlockedByPermissionsPolicy()))
+    ) {
       setPairedBluetoothDevice({ id: printer.address, name: printer.name });
       setPairedBluetoothChar(null);
       setBluetoothStatus('connected');
@@ -1558,6 +2010,9 @@ export default function BillingTerminal({
         setPairedGadgetBtList(picked.discovery.devices);
         setBtListNotice(picked.discovery.notice || '');
       }
+      if (picked.blockedByPolicy || picked.discovery?.bluetoothBlockedByPolicy) {
+        setBtBlockedByPolicy(true);
+      }
       if (!picked.printer) {
         setBluetoothStatus(pairedBluetoothDevice ? 'connected' : 'disconnected');
         if (picked.error) setBluetoothErrorMessage(picked.error);
@@ -1572,6 +2027,24 @@ export default function BillingTerminal({
     }
   };
 
+  const handleAddManualTerminalBluetooth = async () => {
+    const cleanName = manualTerminalBtName.trim();
+    if (!cleanName) {
+      setBluetoothErrorMessage('Enter your Bluetooth printer name (e.g. MTP-2, RPP02N, XP-P300).');
+      return;
+    }
+    const added = await addManualBluetoothPrinterOnGadget({
+      name: cleanName,
+      address: manualTerminalBtAddr.trim() || undefined,
+      transport: isAndroidMobileBrowser() ? 'rawbt' : 'ble',
+    });
+    setPairedGadgetBtList(added.discovery.devices);
+    setManualTerminalBtName('');
+    setManualTerminalBtAddr('');
+    setBluetoothErrorMessage('');
+    await selectAndConnectPairedPrinter(added.printer);
+  };
+
   const disconnectBluetoothPrinter = () => {
     if (pairedBluetoothDevice && pairedBluetoothDevice.gatt?.connected) {
       pairedBluetoothDevice.gatt.disconnect();
@@ -1582,59 +2055,365 @@ export default function BillingTerminal({
     setBluetoothStatus('disconnected');
   };
 
-  const handleBluetoothPrint = async () => {
-    if (!activeReceipt) return;
+  const getEffectiveLinkedPrinter = () => {
+    const cfg = loadGadgetPrinterConfig() || gadgetPrinterConfig;
+    const savedMeta = getSelectedPrinterMetadata(getActiveBusinessId());
+    const name =
+      (cfg?.printerStatus === 'Linked' && cfg.printerName) ||
+      (settings.printerStatus === 'Linked' && settings.printerName) ||
+      selectedGadgetBtPrinter?.name ||
+      pairedBluetoothDevice?.name ||
+      savedMeta?.optionValue ||
+      savedMeta?.name ||
+      '';
+    const iface =
+      cfg?.printerInterface ||
+      settings.printerInterface ||
+      (selectedGadgetBtPrinter || pairedBluetoothDevice || savedMeta ? 'Bluetooth Low Energy (BLE)' : '');
+    const status: 'Linked' | 'Not Linked' =
+      cfg?.printerStatus === 'Linked' && cfg.printerName
+        ? 'Linked'
+        : settings.printerStatus === 'Linked' && settings.printerName
+          ? 'Linked'
+          : (selectedGadgetBtPrinter || pairedBluetoothDevice)
+            ? 'Linked'
+            : 'Not Linked';
+    const autoPrint = cfg ? cfg.autoPrintReceipt !== false : settings.autoPrintReceipt !== false;
+    const paperWidth = cfg?.paperWidth || settings.paperWidth || '58mm';
+    const ifaceLower = iface.toLowerCase();
+    const isBluetooth =
+      status === 'Linked' &&
+      name !== 'System Print Dialog (OS)' &&
+      name !== 'Generic Cloud-POS Printer Spooler' &&
+      (ifaceLower.includes('bluetooth') || ifaceLower.includes('rawbt') || Boolean(cfg?.deviceId || cfg?.deviceAddress || savedMeta?.address || selectedGadgetBtPrinter || pairedBluetoothDevice));
+    return {
+      name,
+      iface,
+      status,
+      autoPrint,
+      paperWidth,
+      isBluetooth,
+      deviceId: cfg?.deviceId || selectedGadgetBtPrinter?.id || pairedBluetoothDevice?.id || savedMeta?.id || '',
+      deviceAddress: cfg?.deviceAddress || selectedGadgetBtPrinter?.address || savedMeta?.address || savedMeta?.id || '',
+    };
+  };
+
+  const printReceiptViaCleanIframe = (receipt: any, paperW: '58mm' | '80mm' = '58mm'): boolean => {
+    try {
+      const br = getBranchReceiptDetails(receipt.store_id);
+      const safe = (v: any) =>
+        String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+      const itemsHtml = (receipt.items || [])
+        .map(
+          (x: any) => `
+            <div style="display:flex;justify-content:space-between;margin:3px 0;font-weight:bold;">
+              <span>${safe(x.product?.name || 'Item')}</span>
+              <span>${safe(settings.currency)}${((Number(x.product?.price || 0)) * Number(x.quantity || 1)).toFixed(2)}</span>
+            </div>
+            <div style="font-size:10px;color:#444;margin-bottom:4px;">
+              ${Number(x.quantity || 1)} x ${safe(settings.currency)}${Number(x.product?.price || 0).toFixed(2)}
+            </div>`
+        )
+        .join('');
+
+      const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Receipt ${safe(receipt.id)}</title>
+<style>
+  @page { size: ${paperW} auto; margin: 2mm; }
+  body { font-family: "Times New Roman", Times, serif; width: ${paperW === '80mm' ? '74mm' : '52mm'}; margin: 0 auto; color: #000; font-size: 11px; line-height: 1.35; }
+  .center { text-align: center; }
+  .row { display: flex; justify-content: space-between; margin: 2px 0; }
+  .hr { border-top: 1px dashed #333; margin: 6px 0; }
+  .total { border: 1.5px solid #000; padding: 5px 6px; font-weight: bold; font-size: 13px; margin: 6px 0; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+  <div class="center">
+    <div style="font-weight:bold;font-size:14px;text-transform:uppercase;">${safe(settings.storeName || 'POS STORE')}</div>
+    <div style="font-weight:bold;font-size:11px;">BRANCH: ${safe(br.name)}</div>
+    ${br.location ? `<div style="font-size:10px;">${safe(br.location)}</div>` : ''}
+    ${br.phone ? `<div style="font-size:10px;">Tel: ${safe(br.phone)}</div>` : ''}
+    ${settings.tpin ? `<div style="font-size:10px;font-weight:bold;">TPIN: ${safe(settings.tpin)}</div>` : ''}
+  </div>
+  <div class="hr"></div>
+  <div class="row"><span>INVOICE:</span><strong>${safe(receipt.id)}</strong></div>
+  <div class="row"><span>DATE:</span><span>${safe(receipt.date)}</span></div>
+  <div class="row"><span>CASHIER:</span><span>${safe(receipt.performed_by || localStorage.getItem('logged_in_user_name') || 'Cashier')}</span></div>
+  ${receipt.customer?.name ? `<div class="row"><span>CUSTOMER:</span><span>${safe(receipt.customer.name)}</span></div>` : ''}
+  <div class="hr"></div>
+  ${itemsHtml}
+  <div class="hr"></div>
+  <div class="row"><span>Subtotal:</span><span>${safe(settings.currency)}${Number(receipt.subtotal || 0).toFixed(2)}</span></div>
+  ${Number(receipt.discount || 0) > 0 ? `<div class="row"><span>Discount:</span><span>-${safe(settings.currency)}${Number(receipt.discount || 0).toFixed(2)}</span></div>` : ''}
+  <div class="row"><span>VAT (${safe(receipt.taxRate ?? settings.taxRate)}%):</span><span>${safe(settings.currency)}${Number(receipt.tax || 0).toFixed(2)}</span></div>
+  <div class="total"><span>GRAND TOTAL:</span><span>${safe(settings.currency)}${Number(receipt.total || 0).toFixed(2)}</span></div>
+  <div class="row"><span>Payment:</span><strong>${safe(receipt.paymentMethod)}</strong></div>
+  ${Number(receipt.cashReceived || 0) > 0 && receipt.paymentMethod === 'Cash' ? `<div class="row"><span>Tendered:</span><span>${safe(settings.currency)}${Number(receipt.cashReceived).toFixed(2)}</span></div><div class="row"><span>Change:</span><strong>${safe(settings.currency)}${Number(receipt.change || 0).toFixed(2)}</strong></div>` : ''}
+  <div class="hr"></div>
+  <div class="center" style="font-size:10px;">
+    ${settings.receiptFooter ? `<div>${safe(settings.receiptFooter)}</div>` : ''}
+    <div style="font-style:italic;margin-top:2px;">Thank you for shopping with us!</div>
+    <div style="font-family:monospace;margin-top:4px;">*${safe(receipt.id)}*</div>
+  </div>
+</body>
+</html>`;
+
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '1px';
+      iframe.style.height = '1px';
+      iframe.style.border = '0';
+      iframe.style.opacity = '0';
+      iframe.style.pointerEvents = 'none';
+      document.body.appendChild(iframe);
+
+      const doc = iframe.contentDocument || iframe.contentWindow?.document;
+      if (!doc || !iframe.contentWindow) {
+        document.body.removeChild(iframe);
+        safeSystemPrint();
+        return true;
+      }
+      doc.open();
+      doc.write(html);
+      doc.close();
+
+      setTimeout(() => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          safeSystemPrint();
+        } finally {
+          setTimeout(() => {
+            try {
+              if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+            } catch {}
+          }, 2500);
+        }
+      }, 120);
+      return true;
+    } catch {
+      safeSystemPrint();
+      return false;
+    }
+  };
+
+  const handleSmartPrintReceipt = async (
+    receiptOverride?: any,
+    options?: { isAuto?: boolean; forceBluetooth?: boolean; forceSystem?: boolean }
+  ) => {
+    const targetReceipt = receiptOverride || activeReceipt;
+    if (!targetReceipt) return;
+
+    const linked = getEffectiveLinkedPrinter();
+    const isAuto = Boolean(options?.isAuto);
+    const shouldUseBluetooth =
+      Boolean(options?.forceBluetooth) || (!options?.forceSystem && linked.isBluetooth);
 
     setIsBtPrinting(true);
     setBtSuccess(false);
+    setReceiptPrintFeedback({
+      state: 'printing',
+      message: shouldUseBluetooth
+        ? `${isAuto ? 'Auto-printing' : 'Sending receipt'} to ${linked.name || 'Bluetooth printer'}...`
+        : `${isAuto ? 'Auto-printing' : 'Preparing'} receipt...`,
+    });
 
-    const { bytes, textPreview } = generateEscPosData(activeReceipt);
+    const { bytes, textPreview } = generateEscPosData(targetReceipt);
     setBtEscPosText(textPreview);
-    
-    const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(' ');
+    const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ');
     setBtEscPosHex(hex);
 
     try {
-      const savedMeta = getSelectedPrinterMetadata(getActiveBusinessId());
-      const targetPrinter =
-        selectedGadgetBtPrinter ||
-        pairedGadgetBtList.find((d) => savedMeta?.id && d.id === savedMeta.id) ||
-        null;
+      // 1. Direct Hardware Bluetooth ESC/POS Printing (Android Native RFCOMM or Web Bluetooth GATT)
+      if (shouldUseBluetooth) {
+        const savedMeta = getSelectedPrinterMetadata(getActiveBusinessId());
+        const targetPrinter =
+          selectedGadgetBtPrinter ||
+          pairedGadgetBtList.find(
+            (d) =>
+              (linked.deviceId && d.id === linked.deviceId) ||
+              (savedMeta?.id && d.id === savedMeta.id) ||
+              (linked.name && (formatHardwarePrinterValue(d) === linked.name || d.name === linked.name))
+          ) ||
+          null;
 
-      if (pairedBluetoothChar || (isNativeAndroidPlatform() && (targetPrinter?.address || savedMeta?.address))) {
-        const dispatch = await sendEscPosToHardwarePrinter({
-          printer: targetPrinter,
-          addressOrId: targetPrinter?.address || savedMeta?.address || savedMeta?.id,
-          writeChar: pairedBluetoothChar,
-          bytes,
-        });
-        if (!dispatch.dispatched) {
-          throw new Error(dispatch.error || 'Bluetooth print transmission failed.');
+        const targetAddrOrId =
+          targetPrinter?.address ||
+          linked.deviceAddress ||
+          linked.deviceId ||
+          savedMeta?.address ||
+          savedMeta?.id ||
+          '';
+
+        const cachedChar = pairedBluetoothChar || getCachedWebBluetoothChar(targetPrinter?.id || targetAddrOrId);
+
+        if (cachedChar || targetAddrOrId || linked.iface.toLowerCase().includes('rawbt')) {
+          const dispatch = await sendEscPosToHardwarePrinter({
+            printer: targetPrinter,
+            addressOrId: targetAddrOrId,
+            printerInterface: linked.iface,
+            writeChar: cachedChar,
+            bytes,
+          });
+          if (dispatch.dispatched) {
+            setBtSuccess(true);
+            setBluetoothStatus('connected');
+            setBluetoothErrorMessage('');
+            setReceiptPrintFeedback({
+              state: 'success',
+              message:
+                dispatch.method === 'android_rawbt'
+                  ? `${isAuto ? 'Auto-sent' : 'Sent'} ESC/POS ticket via Android RawBT Bluetooth Bridge (${targetPrinter?.name || linked.name || 'Thermal Printer'}).`
+                  : `${isAuto ? 'Auto-printed' : 'Printed'} directly to ${targetPrinter?.name || linked.name || 'Bluetooth Printer'}.`,
+            });
+            return;
+          }
+          const errText = dispatch.error || 'Bluetooth printer did not respond.';
+          if (isAuto) {
+            setReceiptPrintFeedback({
+              state: 'warning',
+              message: `Linked printer "${linked.name}" needs connection (${errText}). Tap PRINT RECEIPT to connect & print.`,
+              showLinkAction: true,
+            });
+            return;
+          }
+          setBluetoothErrorMessage(errText);
+          setBluetoothStatus('error');
+          setReceiptPrintFeedback({
+            state: 'error',
+            message: `Could not reach "${linked.name || 'Bluetooth printer'}": ${errText}`,
+            showLinkAction: true,
+          });
+          setShowBluetoothPanel(true);
+          refreshTerminalPairedBluetooth();
+          return;
         }
-        setBtSuccess(true);
-      } else {
-        // Refresh paired devices and open the Bluetooth Printer Center so cashier can pick/connect any paired Bluetooth device on the gadget
+
+        // Bluetooth mode requested, but no device address/handle yet
+        if (isAuto) {
+          setReceiptPrintFeedback({
+            state: 'warning',
+            message: 'Link a Bluetooth printer in Settings to enable automatic printing.',
+            showLinkAction: true,
+          });
+          return;
+        }
+        setReceiptPrintFeedback({
+          state: 'warning',
+          message: 'No paired Bluetooth printer connected yet. Select or pair your printer below.',
+          showLinkAction: true,
+        });
         setShowBluetoothPanel(true);
         refreshTerminalPairedBluetooth();
+        return;
+      }
+
+      // 2. Generic Cloud-POS Printer Spooler Mode
+      if (linked.status === 'Linked' && linked.name === 'Generic Cloud-POS Printer Spooler' && !options?.forceSystem) {
+        setBtSuccess(true);
+        setReceiptPrintFeedback({
+          state: 'success',
+          message: `${isAuto ? 'Auto-spooled' : 'Spooled'} ESC/POS receipt to Generic Cloud-POS Printer Spooler.`,
+        });
+        return;
+      }
+
+      // 3. System Print Dialog (OS) or No Linked Hardware Printer
+      if (isAuto) {
+        if (linked.status === 'Linked' && linked.name === 'System Print Dialog (OS)' && !isNativeAndroidPlatform()) {
+          const isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
+          if (!isEmbedded) {
+            printReceiptViaCleanIframe(targetReceipt, linked.paperWidth);
+            setReceiptPrintFeedback({
+              state: 'success',
+              message: 'Sent automatically to System Print Dialog (OS).',
+            });
+          } else {
+            setReceiptPrintFeedback({
+              state: 'warning',
+              message: 'System Print ready — tap PRINT RECEIPT or link a Bluetooth printer in Settings for silent auto-printing.',
+              showLinkAction: true,
+            });
+          }
+        } else {
+          setReceiptPrintFeedback({
+            state: 'idle',
+            message: '',
+          });
+        }
+        return;
+      }
+
+      // Manual tap on PRINT RECEIPT without a linked Bluetooth printer
+      if (isNativeAndroidPlatform()) {
+        const compiled = generatePdfReceipt(targetReceipt, linked.paperWidth, true);
+        if (compiled) {
+          await exportAndSharePdf(compiled.filename, compiled.doc);
+          setReceiptPrintFeedback({
+            state: 'success',
+            message: 'Opened Android Print / Share Spooler. Link a Bluetooth printer in Settings for instant automatic printing.',
+            showLinkAction: true,
+          });
+          return;
+        }
+      }
+
+      // Web / Mobile Browser: try clean iframe print, and detect embedded/mobile environments where system print may be suppressed
+      const isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
+      const isMobileUa = typeof navigator !== 'undefined' && /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
+
+      printReceiptViaCleanIframe(targetReceipt, linked.paperWidth);
+
+      if (linked.status !== 'Linked') {
+        setReceiptPrintFeedback({
+          state: 'warning',
+          message: isEmbedded || isMobileUa
+            ? 'No Bluetooth printer linked yet (mobile preview blocks system print popups). Link your Bluetooth printer in Settings for instant automatic printing, or tap Download PDF.'
+            : 'System print dialog triggered. Link a Bluetooth printer in Settings for automatic 1-tap printing.',
+          showLinkAction: true,
+        });
+      } else {
+        setReceiptPrintFeedback({
+          state: isEmbedded || isMobileUa ? 'warning' : 'success',
+          message: isEmbedded || isMobileUa
+            ? `Print sent to "${linked.name}". If your mobile browser blocks system print popups, link a Bluetooth printer in Settings or tap Download PDF.`
+            : `Print job sent to "${linked.name}".`,
+          showLinkAction: isEmbedded || isMobileUa,
+        });
       }
     } catch (err: any) {
-      console.error("BLE printing failed", err);
-      setBluetoothErrorMessage(`Real peripheral print failed: ${err.message || err}. Visualized ticket code streams generated successfully below!`);
-      setBluetoothStatus('error');
-      setShowBluetoothPanel(true);
+      console.error('Receipt print failed', err);
+      setReceiptPrintFeedback({
+        state: 'error',
+        message: `Print failed: ${err?.message || err}. Try reconnecting your Bluetooth printer or tap Download PDF.`,
+        showLinkAction: true,
+      });
     } finally {
       setIsBtPrinting(false);
     }
   };
 
+  const handleBluetoothPrint = async () => {
+    await handleSmartPrintReceipt(activeReceipt, { isAuto: false, forceBluetooth: true });
+  };
+
   const handleConfirmAndPrint = () => {
     setShowReceiptHtmlPreview(false);
     if (pendingPrintMode === 'bluetooth') {
-      handleBluetoothPrint();
+      void handleSmartPrintReceipt(activeReceipt, { isAuto: false, forceBluetooth: true });
     } else if (pendingPrintMode === 'system') {
-      safeSystemPrint();
+      void handleSmartPrintReceipt(activeReceipt, { isAuto: false, forceSystem: true });
     } else {
-      safeSystemPrint();
+      void handleSmartPrintReceipt(activeReceipt, { isAuto: false });
     }
   };
 
@@ -2985,13 +3764,19 @@ export default function BillingTerminal({
           return prevCart;
         }
         const updatedCart = [...prevCart];
-        updatedCart[existingIdx].quantity += 1;
+        updatedCart[existingIdx] = {
+          ...updatedCart[existingIdx],
+          quantity: currentQty + 1,
+        };
         return updatedCart;
       } else {
         return [...prevCart, { product, quantity: 1 }];
       }
     });
   };
+
+  const addToCartRef = React.useRef(addToCart);
+  addToCartRef.current = addToCart;
 
   const updateQuantity = (productId: number, delta: number) => {
     const existingIdx = cart.findIndex(item => item.product.id === productId);
@@ -3103,8 +3888,8 @@ export default function BillingTerminal({
       alert('Precision Gating: Positive integer quantity required.');
       return;
     }
-    if (quickSelectedProduct.stock < qty) {
-      alert(`Stock Gating Error: Mismatch on available warehouse levels.\nRequested: ${qty} units | Available in ${activeStore.toUpperCase()} branch: ${quickSelectedProduct.stock} units.`);
+    if (quickSelectedProduct.is_service !== 1 && quickSelectedProduct.stock < qty) {
+      alert(`Stock Gating Error: Mismatch on available warehouse levels.\nRequested: ${qty} units | Available in ${(activeStore || 'MAIN').toUpperCase()} branch: ${quickSelectedProduct.stock} units.`);
       return;
     }
 
@@ -3187,12 +3972,13 @@ export default function BillingTerminal({
 
       // 3. Decrease branch specific and catalog stock level
       if (quickSelectedProduct.is_service !== 1) {
-        const spCheckQs = runSql(`SELECT id FROM store_products WHERE product_id = ${quickSelectedProduct.id} AND store_id = '${sqlEsc(activeStId)}'`, 'Quick Sale: Verify branch stock row', true);
+        const qsBizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
+        const spCheckQs = runSql(`SELECT id FROM store_products WHERE product_id = ${quickSelectedProduct.id} AND store_id = '${sqlEsc(activeStId)}'${qsBizMatch}`, 'Quick Sale: Verify branch stock row', true);
         if (spCheckQs.success && Array.isArray(spCheckQs.data) && spCheckQs.data.length > 0) {
           runSql(`
             UPDATE store_products 
             SET stock = stock - ${qty} 
-            WHERE product_id = ${quickSelectedProduct.id} AND store_id = '${sqlEsc(activeStId)}'
+            WHERE product_id = ${quickSelectedProduct.id} AND store_id = '${sqlEsc(activeStId)}'${qsBizMatch}
           `, `Quick Sale: Decrement stock units from ${activeStId.toUpperCase()}`);
         } else {
           runSql(`
@@ -3210,7 +3996,7 @@ export default function BillingTerminal({
         runSql(`
           UPDATE products
           SET stock = stock - ${qty}
-          WHERE id = ${quickSelectedProduct.id}
+          WHERE id = ${quickSelectedProduct.id}${qsBizMatch}
         `, `Quick Sale: Decrement catalog stock`);
       }
 
@@ -3947,7 +4733,7 @@ export default function BillingTerminal({
     });
 
     // Capture receipt details with ZRA Fiscal parameters & transacting branch
-    setActiveReceipt({
+    const completedReceipt = {
       id: orderId,
       store_id: activeStId,
       performed_by: activeCashierName,
@@ -3979,7 +4765,17 @@ export default function BillingTerminal({
       offlinePending: !isDeviceOnline,
       fiscalStatus: zraResult.fiscalStatus,
       zra: zraResult.zraData,
-    });
+    };
+    setActiveReceipt(completedReceipt);
+    setReceiptPrintFeedback({ state: 'idle', message: '' });
+
+    // Trigger automatic printing when a printer is linked in Settings on this gadget
+    const activePrinterLink = getEffectiveLinkedPrinter();
+    if (activePrinterLink.status === 'Linked' && activePrinterLink.autoPrint) {
+      setTimeout(() => {
+        void handleSmartPrintReceipt(completedReceipt, { isAuto: true });
+      }, 150);
+    }
 
     if (receiptCustomer.phone && receiptCustomer.phone !== 'N/A') {
       setWhatsappPhone(receiptCustomer.phone);
@@ -4467,92 +5263,142 @@ export default function BillingTerminal({
 
         {/* Dynamic products catalog viewport */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 scroll-y-touch touch-pan-y overscroll-contain">
-          
-          {/* CAMERA FEED SCREEN OVERLAY */}
+
+          {/* ORIGINAL FULL-SIZE HIGH-SENSITIVITY DISTANCE BARCODE SCANNER */}
           {isCamerActive && (
-            <div className="bg-slate-900 border border-slate-800 text-white p-4 rounded-2xl mb-4 shadow-xl flex flex-col gap-3 relative overflow-hidden select-none">
-              <div className="flex items-center justify-between border-b border-slate-850 pb-2">
-                <div className="flex items-center gap-1.5">
-                  <Camera size={15} className="text-emerald-400 animate-pulse" />
-                  <span className="text-[11px] font-mono font-bold tracking-widest text-emerald-400 uppercase">Hardware Barcode Scanner Lens</span>
+            <div className="mb-4 bg-slate-900 border border-slate-800 text-white p-3 rounded-2xl shadow-lg flex flex-col gap-2.5 relative overflow-hidden select-none">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Camera size={15} className="text-emerald-400 animate-pulse shrink-0" />
+                  <span className="text-[11px] font-mono font-bold tracking-wider text-emerald-400 uppercase truncate">
+                    Live HD Distance Barcode Scanner
+                  </span>
                 </div>
-                <button 
-                  onClick={() => setIsCameraActive(false)}
-                  className="px-2 py-0.5 text-[9px] uppercase font-bold text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md cursor-pointer transition-colors"
-                >
-                  Close
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {scannerZoomRange && (
+                    <div className="flex items-center bg-slate-800 border border-slate-700 rounded-md p-0.5 gap-0.5">
+                      {[1, 1.5, 2, 3]
+                        .filter((z) => z >= scannerZoomRange.min && z <= scannerZoomRange.max + 0.05)
+                        .map((z) => {
+                          const isActiveZoom = Math.abs(scannerZoom - z) < 0.25;
+                          return (
+                            <button
+                              key={z}
+                              type="button"
+                              onClick={() => handleSetScannerZoom(z)}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold cursor-pointer transition-colors ${
+                                isActiveZoom
+                                  ? 'bg-emerald-500 text-slate-950'
+                                  : 'text-slate-300 hover:text-white hover:bg-slate-700'
+                              }`}
+                              title={`Zoom ${z}x for distance scanning`}
+                            >
+                              {z}x
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+                  {scannerTorchSupported && (
+                    <button
+                      type="button"
+                      onClick={handleToggleScannerTorch}
+                      className={`p-1.5 rounded-md border cursor-pointer transition-colors ${
+                        scannerTorchOn
+                          ? 'bg-amber-400 text-slate-950 border-amber-300'
+                          : 'bg-slate-800 text-slate-300 hover:text-white border-slate-700'
+                      }`}
+                      title={scannerTorchOn ? 'Turn flash off' : 'Turn flash on for dim barcodes'}
+                    >
+                      <Flashlight size={13} />
+                    </button>
+                  )}
+                  {availableCameras.length > 1 && (
+                    <select
+                      value={selectedCameraId}
+                      onChange={(e) => setSelectedCameraId(e.target.value)}
+                      className="bg-slate-800 text-[10px] px-2 py-1 rounded-md border border-slate-700 text-slate-200 focus:outline-hidden max-w-[130px]"
+                      title="Switch camera lens"
+                    >
+                      {availableCameras.map(cam => (
+                        <option key={cam.id} value={cam.id}>{cam.label || `Cam ${cam.id.slice(0, 4)}`}</option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsCameraActive(false)}
+                    className="px-2.5 py-1 text-[10px] uppercase font-bold text-slate-200 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md cursor-pointer transition-colors"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
 
               {cameraError && (
-                <div className="bg-rose-950/40 border border-rose-900 text-rose-200 text-[10px] p-2.5 rounded-lg flex flex-col gap-1 leading-snug font-medium">
-                  <p className="font-bold text-rose-400">⚠️ Camera warning:</p>
+                <div className="bg-rose-950/60 border border-rose-900 text-rose-200 text-xs px-3 py-2 rounded-lg flex flex-col gap-1 leading-snug font-medium">
                   <p className="opacity-95">{cameraError}</p>
                 </div>
               )}
 
-              {/* The element html5-qrcode binds to */}
-              <div className="relative bg-black rounded-lg overflow-hidden border border-slate-800 flex flex-col items-center justify-center">
-                <div id="qr-reader" className="w-full bg-black shrink-0 font-sans" style={{ minHeight: '180px' }}></div>
-                
-                {/* Visual Scanning Reticle Frame overlay */}
-                <div className="absolute inset-0 border-[2px] border-emerald-500/10 pointer-events-none flex items-center justify-center">
-                  <div className="w-36 h-36 border-2 border-emerald-500/30 rounded-xl relative">
-                    <div className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-emerald-400"></div>
-                    <div className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-emerald-400"></div>
-                    <div className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-emerald-400"></div>
-                    <div className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-emerald-400"></div>
-                    {/* Pulsing Scan Laser Line */}
-                    <div className="absolute left-0 right-0 h-0.5 bg-emerald-400 shadow-sm shadow-emerald-400/50 top-1/2 -translate-y-1/2 animate-bounce"></div>
+              {/* Full-size tall viewfinder (retains original size for long-range scanning on any phone) */}
+              <div
+                onClick={handleTapToRefocusScanner}
+                className="relative w-full h-[280px] sm:h-[340px] bg-black rounded-xl overflow-hidden border border-slate-800 cursor-crosshair"
+                title="Tap viewfinder to refocus camera"
+              >
+                <div id="qr-reader" className="w-full h-full bg-black font-sans"></div>
+
+                {/* Large Distance Targeting Reticle Overlay */}
+                <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                  <div
+                    className={`w-[80%] max-w-[310px] h-[155px] sm:h-[185px] border rounded-xl relative transition-all duration-200 ${
+                      scannerFocusPulse
+                        ? 'border-amber-300 scale-95 shadow-lg shadow-amber-400/30'
+                        : 'border-emerald-400/55'
+                    }`}
+                  >
+                    <div className="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-[3px] border-l-[3px] border-white rounded-tl-md"></div>
+                    <div className="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-[3px] border-r-[3px] border-white rounded-tr-md"></div>
+                    <div className="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-[3px] border-l-[3px] border-white rounded-bl-md"></div>
+                    <div className="absolute -bottom-0.5 -right-0.5 w-6 h-6 border-b-[3px] border-r-[3px] border-white rounded-br-md"></div>
+                    <div className="absolute inset-3 border border-emerald-400/70 rounded-md"></div>
+                    <div className="absolute left-2 right-2 h-0.5 bg-emerald-400 shadow-sm shadow-emerald-400/70 top-1/2 -translate-y-1/2 animate-pulse"></div>
                   </div>
                 </div>
-              </div>
 
-              {/* Controls & Helpers */}
-              <div className="flex flex-col gap-2 bg-slate-950/40 p-2.5 rounded-xl border border-slate-850">
-                {/* Camera Selector */}
-                {availableCameras.length > 1 && (
-                  <div className="flex items-center justify-between gap-1.5 text-[11px] border-b border-slate-850/60 pb-2">
-                    <span className="text-[10px] text-slate-400 font-mono font-bold shrink-0">Lenses:</span>
-                    <select
-                      value={selectedCameraId}
-                      onChange={(e) => setSelectedCameraId(e.target.value)}
-                      className="bg-slate-900 text-[10.5px] px-2 py-0.5 rounded border border-slate-750 text-slate-200 focus:outline-hidden max-w-[200px]"
-                    >
-                      {availableCameras.map(cam => (
-                        <option key={cam.id} value={cam.id}>{cam.label || `Camera ${cam.id.slice(0, 5)}`}</option>
-                      ))}
-                    </select>
+                {/* Subtle top-right tap-to-focus badge */}
+                <div className="absolute top-2 right-2 bg-slate-950/75 border border-slate-700/70 rounded-md px-2 py-0.5 text-[9px] font-mono font-bold text-slate-300 pointer-events-none">
+                  {scannerFocusPulse ? 'FOCUSING...' : 'TAP TO FOCUS'}
+                </div>
+
+                {/* Live Scan Feedback overlaid cleanly inside viewfinder bottom */}
+                {scanningMessage && (
+                  <div className="absolute bottom-2 left-2 right-2 bg-emerald-950/90 border border-emerald-700/80 rounded-lg px-3 py-1.5 text-center text-xs text-emerald-200 font-bold truncate shadow-md pointer-events-none">
+                    {scanningMessage}
                   </div>
                 )}
-
-                {/* Instant Scan Simulator Buttons (extremely helpful for clients testing on browser with no camera) */}
-                <div className="flex flex-col gap-1">
-                  <span className="text-[9px] font-mono text-slate-400 font-bold uppercase tracking-wider block">Sandbox Barcode Simulator keys (Click to scan):</span>
-                  <div className="flex flex-wrap gap-1">
-                    {products.slice(0, 6).map(p => (
-                      <button
-                        key={p.id}
-                        onClick={() => {
-                          handleOnScanSuccess(p.sku);
-                        }}
-                        className="px-2 py-1 bg-slate-800 hover:bg-emerald-950 border border-slate-755 hover:border-emerald-800 rounded text-[9px] font-mono text-slate-300 hover:text-emerald-300 cursor-pointer active:scale-95 transition-all"
-                      >
-                        {p.sku} ({p.name.split(' ')[0]})
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </div>
 
-              {/* Scan Toast Success/Failure Message Bar */}
-              {scanningMessage && (
-                <div className="bg-emerald-950/90 border border-emerald-800 rounded-lg p-2.5 text-center text-[11px] text-emerald-200 font-bold animate-pulse shadow-md">
-                  {scanningMessage}
+              {/* Quick-Scan Simulator Strip (only shown when camera fails/unavailable) */}
+              {cameraError && products.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
+                  {products.slice(0, 6).map(p => (
+                    <button
+                      key={p.id}
+                      onClick={() => {
+                        handleOnScanSuccess(p.sku, true);
+                      }}
+                      className="px-2.5 py-1 bg-slate-800 hover:bg-emerald-950 border border-slate-700 hover:border-emerald-800 rounded text-[10px] font-mono text-slate-300 hover:text-emerald-300 whitespace-nowrap shrink-0 cursor-pointer active:scale-95 transition-all"
+                    >
+                      {p.sku} ({p.name.split(' ')[0]})
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
           )}
+
 
           {filteredProducts.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-slate-400 h-64 gap-2">
@@ -5805,25 +6651,105 @@ export default function BillingTerminal({
                         </div>
                       </div>
 
-                      {/* Print and PDF Triggers */}
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => safeSystemPrint()}
-                          className="py-2.5 bg-indigo-650 hover:bg-indigo-700 text-white text-[10px] font-black rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-3xs transition-all uppercase tracking-wider font-sans"
-                        >
-                          <Printer size={12} />
-                          PRINT RECEIPT
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => generatePdfReceipt(activeReceipt, '58mm')}
-                          className="py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-extrabold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 transition-all uppercase tracking-wider font-sans border border-slate-250"
-                        >
-                          <Download size={12} />
-                          DOWNLOAD PDF
-                        </button>
-                      </div>
+                      {/* Linked Printer Indicator + Print and PDF Triggers */}
+                      {(() => {
+                        const linkedPrn = getEffectiveLinkedPrinter();
+                        return (
+                          <div className="flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[9.5px] font-sans">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${
+                                  linkedPrn.status === 'Linked' ? 'bg-emerald-500' : 'bg-amber-500'
+                                }`} />
+                                <span className="truncate font-bold text-slate-700">
+                                  {linkedPrn.status === 'Linked'
+                                    ? `${linkedPrn.name}${linkedPrn.autoPrint ? ' • Auto-Print ON' : ''}`
+                                    : 'No Bluetooth printer linked'}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (onOpenPrinterSettings) {
+                                    setShowPaymentModal(false);
+                                    onOpenPrinterSettings();
+                                  } else {
+                                    setShowBluetoothPanel(true);
+                                    refreshTerminalPairedBluetooth();
+                                  }
+                                }}
+                                className="text-[9.5px] font-black uppercase text-indigo-600 hover:text-indigo-800 shrink-0 cursor-pointer flex items-center gap-1"
+                              >
+                                <Bluetooth size={10} />
+                                {linkedPrn.status === 'Linked' ? 'Change' : 'Link Printer'}
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={isBtPrinting}
+                                onClick={() => void handleSmartPrintReceipt(activeReceipt, { isAuto: false })}
+                                className="py-2.5 bg-indigo-650 hover:bg-indigo-700 disabled:opacity-60 text-white text-[10px] font-black rounded-xl cursor-pointer flex items-center justify-center gap-1.5 shadow-3xs transition-all uppercase tracking-wider font-sans active:scale-98"
+                              >
+                                <Printer size={12} className={isBtPrinting ? 'animate-pulse' : ''} />
+                                {isBtPrinting ? 'PRINTING...' : 'PRINT RECEIPT'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => generatePdfReceipt(activeReceipt, linkedPrn.paperWidth)}
+                                className="py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-extrabold rounded-xl cursor-pointer flex items-center justify-center gap-1.5 transition-all uppercase tracking-wider font-sans border border-slate-250 active:scale-98"
+                              >
+                                <Download size={12} />
+                                DOWNLOAD PDF
+                              </button>
+                            </div>
+
+                            {receiptPrintFeedback.state !== 'idle' && receiptPrintFeedback.message && (
+                              <div
+                                className={`p-2.5 rounded-xl border text-[10px] font-sans font-semibold flex flex-col gap-1.5 leading-snug ${
+                                  receiptPrintFeedback.state === 'success'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : receiptPrintFeedback.state === 'printing'
+                                      ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                      : receiptPrintFeedback.state === 'warning'
+                                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                                }`}
+                              >
+                                <span>{receiptPrintFeedback.message}</span>
+                                {receiptPrintFeedback.showLinkAction && (
+                                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowBluetoothPanel(true);
+                                        refreshTerminalPairedBluetooth();
+                                      }}
+                                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[9.5px] font-black uppercase tracking-wider cursor-pointer inline-flex items-center gap-1"
+                                    >
+                                      <Bluetooth size={10} />
+                                      Pair / Connect Bluetooth
+                                    </button>
+                                    {onOpenPrinterSettings && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setShowPaymentModal(false);
+                                          onOpenPrinterSettings();
+                                        }}
+                                        className="px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-[9.5px] font-extrabold uppercase tracking-wider cursor-pointer"
+                                      >
+                                        Open Printer Settings
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -6504,14 +7430,64 @@ export default function BillingTerminal({
                     </p>
                   )}
 
-                  <button
-                    onClick={connectBluetoothPrinter}
-                    disabled={bluetoothStatus === 'connecting'}
-                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-505 text-white text-[11px] font-extrabold rounded-lg cursor-pointer transition-all flex items-center justify-center gap-1.5 shadow-sm shadow-indigo-600/30 active:scale-98"
-                  >
-                    <Smartphone size={12} className={bluetoothStatus === 'connecting' ? 'animate-spin' : ''} />
-                    {bluetoothStatus === 'connecting' ? 'PAIRING CHANNELS...' : 'SHOW / PAIR GADGET BLUETOOTH'}
-                  </button>
+                  {btBlockedByPolicy && (
+                    <div className="bg-amber-950/50 border border-amber-700/70 rounded-lg p-2.5 flex flex-col gap-2">
+                      <p className="text-[10px] text-amber-200 leading-relaxed font-medium">
+                        Embedded preview restricts live Bluetooth scanning. Open the full app in your browser to scan Bluetooth directly, or add your paired printer below.
+                      </p>
+                      <a
+                        href={getStandaloneAppUrl()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-extrabold rounded-md transition-all flex items-center justify-center gap-1.5 no-underline"
+                      >
+                        <ExternalLink size={12} />
+                        OPEN FULL APP IN BROWSER TO SCAN BT
+                      </a>
+                    </div>
+                  )}
+
+                  {!btBlockedByPolicy && (
+                    <button
+                      onClick={connectBluetoothPrinter}
+                      disabled={bluetoothStatus === 'connecting'}
+                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-505 text-white text-[11px] font-extrabold rounded-lg cursor-pointer transition-all flex items-center justify-center gap-1.5 shadow-sm shadow-indigo-600/30 active:scale-98"
+                    >
+                      <Smartphone size={12} className={bluetoothStatus === 'connecting' ? 'animate-spin' : ''} />
+                      {bluetoothStatus === 'connecting' ? 'PAIRING CHANNELS...' : 'SHOW / PAIR GADGET BLUETOOTH'}
+                    </button>
+                  )}
+
+                  {/* Quick Manual Add for Paired Bluetooth Printer */}
+                  <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2 flex flex-col gap-1.5">
+                    <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">
+                      Add Paired Bluetooth Printer Manually
+                    </span>
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <input
+                        type="text"
+                        value={manualTerminalBtName}
+                        onChange={(e) => setManualTerminalBtName(e.target.value)}
+                        placeholder="Printer name (e.g. MTP-2, RPP02N)"
+                        className="flex-1 px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-md text-[11px] text-white placeholder:text-slate-500 outline-none focus:border-indigo-500"
+                      />
+                      <input
+                        type="text"
+                        value={manualTerminalBtAddr}
+                        onChange={(e) => setManualTerminalBtAddr(e.target.value)}
+                        placeholder="MAC (optional)"
+                        className="sm:w-32 px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-md text-[11px] font-mono text-white placeholder:text-slate-500 outline-none focus:border-indigo-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddManualTerminalBluetooth}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-extrabold rounded-md cursor-pointer transition-colors flex items-center justify-center gap-1 shrink-0"
+                      >
+                        <Plus size={12} />
+                        Add & Link
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Error Box */}
@@ -6550,21 +7526,35 @@ export default function BillingTerminal({
               </div>
               
               <div className="grid grid-cols-2 gap-2 mt-2">
-                {/* Simulated print button to bypass browser sandboxing if Bluetooth is blocked */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsBtPrinting(true);
-                    setTimeout(() => {
-                      setIsBtPrinting(false);
-                      setBtSuccess(true);
-                      alert('✓ Print Simulation Complete! Payload stream dispatched to local terminal mock memory buffers.');
-                    }, 800);
-                  }}
-                  className="py-2.5 bg-slate-800 hover:bg-slate-750 text-[11px] font-extrabold uppercase rounded-lg border border-slate-700 text-slate-300 cursor-pointer active:scale-98 transition-all"
-                >
-                  Test Print Simulation
-                </button>
+                {activeReceipt ? (
+                  <button
+                    type="button"
+                    disabled={isBtPrinting}
+                    onClick={() => {
+                      setShowBluetoothPanel(false);
+                      void handleSmartPrintReceipt(activeReceipt, { isAuto: false, forceBluetooth: true });
+                    }}
+                    className="py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-black uppercase rounded-lg text-white cursor-pointer active:scale-98 transition-all flex items-center justify-center gap-1.5"
+                  >
+                    <Printer size={12} />
+                    {isBtPrinting ? 'Printing...' : 'Print Receipt Now'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsBtPrinting(true);
+                      setTimeout(() => {
+                        setIsBtPrinting(false);
+                        setBtSuccess(true);
+                        setBluetoothErrorMessage('');
+                      }, 600);
+                    }}
+                    className="py-2.5 bg-slate-800 hover:bg-slate-750 text-[11px] font-extrabold uppercase rounded-lg border border-slate-700 text-slate-300 cursor-pointer active:scale-98 transition-all"
+                  >
+                    Test Spool Buffer
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowBluetoothPanel(false)}

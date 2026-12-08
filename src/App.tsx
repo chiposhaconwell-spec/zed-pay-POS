@@ -38,6 +38,7 @@ import {
   setPermanentCompanyIdForUser,
   checkPendingRecordsBeforeLogout,
   processOfflineSyncQueue,
+  whenPersistentStorageHydrated,
 } from './db';
 import {
   auth,
@@ -97,6 +98,7 @@ import BillingTerminal from './components/BillingTerminal';
 import InventoryManager from './components/InventoryManager';
 import SmeDashboard from './components/SmeDashboard';
 import SettingsPanel from './components/SettingsPanel';
+import { loadGadgetPrinterConfig } from './services/bluetoothPrinterService';
 import LaybysBoard from './components/LaybysBoard';
 import AttendancePayroll from './components/AttendancePayroll';
 import QuotationsCreator from './components/QuotationsCreator';
@@ -137,12 +139,24 @@ const DEFAULT_SETTINGS: StoreSettings = {
   printerName: '',
   printerInterface: '',
   printerStatus: 'Not Linked',
+  autoPrintReceipt: true,
 };
 
 export default function App() {
   const [activeTab, setActiveTab2] = useState<ActiveTab>('billing');
   const [showSqlSplit, setShowSqlSplit] = useState(false); // Split-Window split-screen SQL Monitor disabled
-  const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<StoreSettings>(() => {
+    const gp = loadGadgetPrinterConfig();
+    if (!gp) return DEFAULT_SETTINGS;
+    return {
+      ...DEFAULT_SETTINGS,
+      printerName: gp.printerName || '',
+      printerInterface: gp.printerInterface || '',
+      printerStatus: gp.printerStatus === 'Linked' && gp.printerName ? 'Linked' : 'Not Linked',
+      autoPrintReceipt: gp.autoPrintReceipt !== false,
+      paperWidth: gp.paperWidth || DEFAULT_SETTINGS.paperWidth,
+    };
+  });
   const [sqlSeedTrigger, setSqlSeedTrigger] = useState(0);
   const [billingCounterAction, setBillingCounterAction] = useState<'camera' | 'cashup' | 'refunds' | 'history' | null>(null);
 
@@ -258,6 +272,23 @@ export default function App() {
     setShowNavDrawer(false);
     setActiveTab2('settings');
   };
+
+  useEffect(() => {
+    const handleGadgetPrinterUpdated = () => {
+      const gp = loadGadgetPrinterConfig();
+      if (!gp) return;
+      setSettings((prev) => ({
+        ...prev,
+        printerName: gp.printerName || '',
+        printerInterface: gp.printerInterface || prev.printerInterface || '',
+        printerStatus: gp.printerStatus === 'Linked' && gp.printerName ? 'Linked' : 'Not Linked',
+        autoPrintReceipt: gp.autoPrintReceipt !== false,
+        paperWidth: gp.paperWidth || prev.paperWidth,
+      }));
+    };
+    window.addEventListener('pos_printer_updated', handleGadgetPrinterUpdated);
+    return () => window.removeEventListener('pos_printer_updated', handleGadgetPrinterUpdated);
+  }, []);
 
   // Drawer Modals & Counts (Blank on default)
   const [badgeCounts, setBadgeCounts] = useState({ products: 0, customers: 0, staff: 0 });
@@ -547,6 +578,7 @@ export default function App() {
           const targetPermanentBizId = String(match.id);
           void (async () => {
             try {
+              await whenPersistentStorageHydrated();
               if (typeof (auth as any).authStateReady === 'function') {
                 await (auth as any).authStateReady();
               }
@@ -1869,6 +1901,9 @@ export default function App() {
       showSqlSplit={showSqlSplit}
       setShowSqlSplit={setShowSqlSplit}
       storeName={isAuthenticatedSession && activeBusiness.id ? (settings.storeName || activeBusiness.name || '') : ''}
+      printerLinked={Boolean(settings.printerStatus === 'Linked' && settings.printerName)}
+      printerName={settings.printerName || ''}
+      onOpenPrinterSettings={isAuthenticatedSession && activeBusiness.id ? () => openUnifiedSettings('printer') : undefined}
     >
       {!isAuthenticatedSession || !activeBusiness.id || isCreatingNewWorkspace ? (
         /* FULL-SCREEN LOG IN OR CREATE ACCOUNT ONBOARDING GATE (NO PRE-SEEDED DETAILS, BRANCHES, OR STOCK) */
@@ -2489,6 +2524,7 @@ export default function App() {
                       onClearInitialAction={() => setBillingCounterAction(null)}
                       onCartCheckedOut={() => setSqlSeedTrigger(prev => prev + 1)}
                       onStoreChange={handleSwitchBranch}
+                      onOpenPrinterSettings={() => openUnifiedSettings('printer')}
                       onUserRoleChange={(newRole) => {
                         const norm = normalizeRole(newRole);
                         setUserRole(norm);

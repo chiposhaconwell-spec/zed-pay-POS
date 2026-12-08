@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { jsPDF } from 'jspdf';
 import { exportAndSharePdf } from '../androidUtils';
 import { 
@@ -25,9 +26,11 @@ import {
   SlidersHorizontal,
   Filter,
   FileText,
-  Tag
+  Tag,
+  Camera
 } from 'lucide-react';
-import { runSql, getCentralBranches, persistTablesToStorage, logEmployeeAudit, getActiveBusinessId, getActiveStoreId, sqlEsc, getRecordSyncStatus } from '../db';
+import BarcodeScannerModal from './BarcodeScannerModal';
+import { runSql, getCentralBranches, persistTablesToStorage, logEmployeeAudit, getActiveBusinessId, getActiveStoreId, sqlEsc, getRecordSyncStatus, resolveKnownProductImage, parseExplicitStockQuantity } from '../db';
 import { Product, StoreSettings } from '../types';
 import { motion, AnimatePresence, useDragControls } from 'motion/react';
 import { ZRA_TAX_TYPES } from '../zra/zraConfig';
@@ -142,7 +145,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
   const [editSku, setEditSku] = useState<string>('');
   const [editPrice, setEditPrice] = useState<number>(0);
   const [editCost, setEditCost] = useState<number>(0);
-  const [editStock, setEditStock] = useState<number>(0);
+  const [editStock, setEditStock] = useState<string>('');
   const [editCategory, setEditCategory] = useState<string>('');
   const [editBatchNumber, setEditBatchNumber] = useState('');
   const [editExpiryDate, setEditExpiryDate] = useState('');
@@ -152,6 +155,9 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
   const [editImgError, setEditImgError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [addFormError, setAddFormError] = useState<string | null>(null);
+  const [scannerTarget, setScannerTarget] = useState<
+    'none' | 'quick_stock' | 'new_product' | 'edit_product' | 'catalog_search' | 'stocktake_search'
+  >('none');
 
   const processProductImageFile = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
@@ -300,6 +306,64 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
   const [receiveError, setReceiveError] = useState<string | null>(null);
   const [receiveTargetBranch, setReceiveTargetBranch] = useState(activeStore || '');
 
+  const openReceiveModalForProduct = (prod: Product) => {
+    setReceiveProduct(prod);
+    setReceiveQty('10');
+    setReceiveBatch(prod.batch_number || '');
+    setReceiveExpiry(prod.expiry_date || '');
+    setReceiveImg(prod.imageUrl || '');
+    setReceiveError(null);
+    setShowReceiveModal(true);
+  };
+
+  const handleBarcodeScanned = (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!code) return;
+
+    if (scannerTarget === 'new_product') {
+      setNewSku(code);
+      setAddFormError(null);
+      triggerSaveFeedback(`✓ Captured barcode: ${code}`);
+      return;
+    }
+
+    if (scannerTarget === 'edit_product') {
+      setEditSku(code);
+      triggerSaveFeedback(`✓ Updated product SKU/Barcode to ${code}`);
+      return;
+    }
+
+    if (scannerTarget === 'catalog_search') {
+      setSearchText(code);
+      return;
+    }
+
+    if (scannerTarget === 'stocktake_search') {
+      setStocktakeSearchText(code);
+      return;
+    }
+
+    if (scannerTarget === 'quick_stock') {
+      const normalized = code.toLowerCase();
+      const matched = products.find((p) => (p.sku || '').trim().toLowerCase() === normalized);
+      if (matched) {
+        openReceiveModalForProduct(matched);
+        triggerSaveFeedback(`✓ Found "${matched.name}" (${code}) — enter incoming quantity to update stock.`);
+      } else {
+        setAddFormError(null);
+        setNewSku(code);
+        setShowAddModal(true);
+        triggerSaveFeedback(`✓ New barcode ${code} captured — complete product details to add to stock.`);
+      }
+    }
+  };
+
+  const matchedExistingForNewSku = useMemo(() => {
+    const q = newSku.trim().toLowerCase();
+    if (!q) return undefined;
+    return products.find((p) => (p.sku || '').trim().toLowerCase() === q);
+  }, [newSku, products]);
+
   useEffect(() => {
     if (activeStore) {
       setNewTargetBranch(activeStore);
@@ -347,16 +411,18 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     // Map override rows by product_id
     const spMap: Record<number, Record<string, { stock: number; price: number }>> = {};
     spList.forEach((sp: any) => {
+      const spStoreNorm = String(sp.store_id || '').trim().toLowerCase();
       if (!spMap[sp.product_id]) {
         spMap[sp.product_id] = {};
       }
-      spMap[sp.product_id][sp.store_id] = {
+      spMap[sp.product_id][spStoreNorm] = {
         stock: sp.stock,
         price: sp.price
       };
     });
 
     const dynamicStoreIds = getStoresList().map(s => s.id);
+    const effectiveStoreNorm = String(activeStore || getActiveStoreId(undefined, activeBizId) || '').trim().toLowerCase();
 
     // 3. Construct matrix rows
     return rawProds.map((p: any) => {
@@ -364,9 +430,10 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       let totalStock = 0;
 
       dynamicStoreIds.forEach(storeId => {
-        const override = spMap[p.id]?.[storeId];
-        const stockVal = override ? override.stock : (storeId === activeStore ? Number(p.stock || 0) : 0);
-        const priceVal = override ? override.price : p.price;
+        const storeNorm = String(storeId || '').trim().toLowerCase();
+        const override = spMap[p.id]?.[storeNorm];
+        const stockVal = override ? Number(override.stock) : (storeNorm === effectiveStoreNorm ? Number(p.stock || 0) : 0);
+        const priceVal = override ? Number(override.price) : Number(p.price || 0);
         stores[storeId] = { stock: stockVal, price: priceVal };
         totalStock += stockVal;
       });
@@ -605,16 +672,19 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     const activeBizId = getActiveBusinessId();
     const bizCond = activeBizId ? `business_id = '${sqlEsc(activeBizId)}'` : `(business_id IS NULL OR business_id = '')`;
     const stBizCond = activeBizId ? `st.business_id = '${sqlEsc(activeBizId)}'` : `(st.business_id IS NULL OR st.business_id = '')`;
-    // Load branch-specific price and stock strictly separated by activeStore and business_id
+    const effectiveStore = activeStore || getActiveStoreId(undefined, activeBizId);
+    const effectiveStoreNorm = String(effectiveStore || '').trim().toLowerCase();
+    // Load branch-specific price and stock strictly separated by effectiveStore and business_id
     const spAllRes = runSql(`SELECT product_id, store_id, stock, price FROM store_products WHERE ${bizCond}`, 'Inventory: Fetch all branch stock overrides', true);
     const spList = (spAllRes.success && Array.isArray(spAllRes.data)) ? spAllRes.data : [];
-    const prodRes = runSql(`SELECT * FROM products WHERE ${bizCond}`, `Inventory: Fetch base catalog for branch [${(activeStore || 'MAIN').toUpperCase()}]`);
+    const prodRes = runSql(`SELECT * FROM products WHERE ${bizCond}`, `Inventory: Fetch base catalog for branch [${(effectiveStore || 'MAIN').toUpperCase()}]`);
     if (prodRes.success && Array.isArray(prodRes.data)) {
       const branchScopedProducts = prodRes.data.map((p: any) => {
-        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id) === String(activeStore));
+        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id || '').trim().toLowerCase() === effectiveStoreNorm);
         const hasAnyBranchRecord = spList.some((sp: any) => Number(sp.product_id) === Number(p.id));
         return {
           ...p,
+          imageUrl: resolveKnownProductImage(activeBizId, p.id, p.imageUrl),
           price: override !== undefined ? Number(override.price) : Number(p.price || 0),
           stock: override !== undefined ? Number(override.stock) : (hasAnyBranchRecord ? 0 : Number(p.stock || 0))
         };
@@ -650,6 +720,17 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
 
   useEffect(() => {
     loadRawData();
+    const handleRehydrate = () => {
+      loadRawData();
+    };
+    window.addEventListener('database-rehydrated', handleRehydrate);
+    window.addEventListener('local_db_restored', handleRehydrate);
+    window.addEventListener('pos_data_updated', handleRehydrate);
+    return () => {
+      window.removeEventListener('database-rehydrated', handleRehydrate);
+      window.removeEventListener('local_db_restored', handleRehydrate);
+      window.removeEventListener('pos_data_updated', handleRehydrate);
+    };
   }, [activeStore]);
 
   const handleStartEdit = (prod: Product) => {
@@ -663,13 +744,13 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     setEditSku(prod.sku || '');
     setEditPrice(prod.price);
     setEditCost(prod.cost);
-    setEditStock(prod.stock);
+    setEditStock(String(prod.stock ?? ''));
     setEditCategory(prod.category || 'General');
     setEditBatchNumber(prod.batch_number || '');
     setEditExpiryDate(prod.expiry_date || '');
     setEditItemClsCd(prod.item_cls_cd || '');
     setEditTaxTyCd(prod.tax_ty_cd || 'A');
-    setEditImg(prod.imageUrl || '');
+    setEditImg(resolveKnownProductImage(getActiveBusinessId(), prod.id, prod.imageUrl));
     setEditImgError(null);
   };
 
@@ -677,20 +758,23 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     if (isReadOnly) return;
     
     const targetProd = products.find(p => p.id === id);
-    const oldStock = targetProd ? targetProd.stock : editStock;
-    const stockDiff = editStock - oldStock;
+    const oldStock = targetProd ? Number(targetProd.stock || 0) : 0;
+    const parsedEditStock = parseExplicitStockQuantity(editStock);
+    // Never silently replace existing stock with 0 when the stock field is left empty/blank
+    const nextStockVal = parsedEditStock !== null ? parsedEditStock : oldStock;
+    const stockDiff = nextStockVal - oldStock;
     const catToSave = (editCategory || 'General').trim();
     const nameToSave = (editName || targetProd?.name || `Product #${id}`).trim();
     const descToSave = (editDescription || '').trim();
     const skuToSave = (editSku || targetProd?.sku || `SKU-${id}`).trim();
-    const imgToSave = editImg.trim();
+    const imgToSave = editImg.trim() === '__IDB_IMAGE__' ? '' : editImg.trim();
 
     const activeBizId = getActiveBusinessId();
     const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
     const targetBranch = getActiveStoreId(activeStore, activeBizId);
 
     // 1. Update the default primary products table (preserving permanent store records and historical dates untouched)
-    const updateGlobalSql = `UPDATE products SET name = '${sqlEsc(nameToSave)}', description = '${sqlEsc(descToSave)}', sku = '${sqlEsc(skuToSave)}', category = '${sqlEsc(catToSave)}', price = ${editPrice}, cost = ${editCost}, stock = ${editStock}, imageUrl = '${sqlEsc(imgToSave)}', batch_number = '${sqlEsc(editBatchNumber)}', expiry_date = '${sqlEsc(editExpiryDate)}', item_cls_cd = '${sqlEsc(editItemClsCd)}', tax_ty_cd = '${sqlEsc(editTaxTyCd)}' WHERE id = ${id}${bizMatch}`;
+    const updateGlobalSql = `UPDATE products SET name = '${sqlEsc(nameToSave)}', description = '${sqlEsc(descToSave)}', sku = '${sqlEsc(skuToSave)}', category = '${sqlEsc(catToSave)}', price = ${editPrice}, cost = ${editCost}, stock = ${nextStockVal}, imageUrl = '${sqlEsc(imgToSave)}', batch_number = '${sqlEsc(editBatchNumber)}', expiry_date = '${sqlEsc(editExpiryDate)}', item_cls_cd = '${sqlEsc(editItemClsCd)}', tax_ty_cd = '${sqlEsc(editTaxTyCd)}' WHERE id = ${id}${bizMatch}`;
     runSql(updateGlobalSql, `Inventory: Sync baseline pricing, stock, image and category for Product ID #${id}`);
 
     // 2. Update or insert the store_products row for active branch store!
@@ -699,7 +783,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     if (selectCheck.success && Array.isArray(selectCheck.data) && selectCheck.data.length > 0) {
       const updateBranchSql = `
         UPDATE store_products 
-        SET price = ${editPrice}, stock = ${editStock} 
+        SET price = ${editPrice}, stock = ${nextStockVal} 
         WHERE product_id = ${id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}
       `;
       runSql(updateBranchSql, `Inventory: Alter specific override price to ${editPrice} on branch ${targetBranch}`);
@@ -707,9 +791,20 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       const spId = `sp_${id}_${targetBranch}`;
       const insertBranchSql = `
         INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
-        VALUES ('${spId}', ${id}, '${sqlEsc(targetBranch)}', ${editStock}, ${editPrice}, '${sqlEsc(activeBizId)}')
+        VALUES ('${spId}', ${id}, '${sqlEsc(targetBranch)}', ${nextStockVal}, ${editPrice}, '${sqlEsc(activeBizId)}')
       `;
       runSql(insertBranchSql, `Inventory: Create specific override price for product in branch ${targetBranch}`);
+    }
+
+    // Recompute total catalog stock across all branches so products.stock never drifts from store_products
+    const totalSpRes = runSql(
+      `SELECT SUM(stock) AS total_stock FROM store_products WHERE product_id = ${id}${bizMatch}`,
+      'Inventory: Recompute total stock across branches',
+      true
+    );
+    if (totalSpRes.success && Array.isArray(totalSpRes.data) && totalSpRes.data.length > 0 && totalSpRes.data[0].total_stock !== null) {
+      const totalAllBranches = Math.max(0, Number(totalSpRes.data[0].total_stock || 0));
+      runSql(`UPDATE products SET stock = ${totalAllBranches} WHERE id = ${id}${bizMatch}`, 'Inventory: Sync catalog total stock', true);
     }
 
     // 3. Log transaction if stock level changed
@@ -728,7 +823,7 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
           ${valueImpact.toFixed(2)},
           0.00,
           'SUCCESS',
-          'Manual stock edit for ${nameToSave.replace(/'/g, "''")}: ${stockDiff > 0 ? '+' : ''}${stockDiff} units (New level: ${editStock})',
+          'Manual stock edit for ${nameToSave.replace(/'/g, "''")}: ${stockDiff > 0 ? '+' : ''}${stockDiff} units (New level: ${nextStockVal})',
           '${nowStr}',
           '${nowStr}',
           '${userRole}',
@@ -738,13 +833,13 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       `, 'Log manual stock edit transaction');
     }
 
-    logEmployeeAudit('STOCK', 'Adjusted Product Stock/Price', `Updated ${nameToSave}: New Price = K${editPrice}, New Stock = ${editStock} (${stockDiff >= 0 ? '+' : ''}${stockDiff})`, Math.abs(stockDiff * editCost), targetBranch);
+    logEmployeeAudit('STOCK', 'Adjusted Product Stock/Price', `Updated ${nameToSave}: New Price = K${editPrice}, New Stock = ${nextStockVal} (${stockDiff >= 0 ? '+' : ''}${stockDiff})`, Math.abs(stockDiff * editCost), targetBranch);
 
     setEditingId(null);
     loadRawData();
     persistTablesToStorage();
     window.dispatchEvent(new Event('pos_data_updated'));
-    triggerSaveFeedback(`✓ Changes saved for "${nameToSave}" (${settings.currency}${editPrice.toFixed(2)} | Stock: ${editStock})`);
+    triggerSaveFeedback(`✓ Changes saved for "${nameToSave}" (${settings.currency}${editPrice.toFixed(2)} | Stock: ${nextStockVal})`);
   };
 
   const handleDeleteProduct = (id: number, name: string) => {
@@ -886,8 +981,8 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
     triggerSaveFeedback(`✓ Saved new product "${cleanName}" (SKU: ${cleanSku}) with ${stockNum} units into branch [${targetBranch.toUpperCase()}]!`);
   };
 
-  const handleReceiveStockSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleReceiveStockSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!receiveProduct) return;
     
     const parsedAdd = parseInt(receiveQty, 10);
@@ -896,7 +991,11 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       return;
     }
 
-    const nextImg = receiveImg.trim();
+    const rawImgInput = receiveImg.trim();
+    const activeBizId = getActiveBusinessId();
+    const nextImg = rawImgInput === '__IDB_IMAGE__'
+      ? resolveKnownProductImage(activeBizId, receiveProduct.id, '')
+      : rawImgInput;
     const prevImg = (receiveProduct.imageUrl || '').trim();
     const imageChanged = nextImg !== prevImg;
 
@@ -905,35 +1004,45 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       return;
     }
     
-    const activeBizId = getActiveBusinessId();
     const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
     const targetBranch = receiveTargetBranch || activeStore || getActiveStoreId(undefined, activeBizId);
+    const effectiveAdd = receiveProduct.is_service === 1 ? 0 : parsedAdd;
     
     // Update products table with quantity, batch, expiry, and imageUrl without altering permanent store dates/timestamps
     const updatePrimary = `
       UPDATE products 
-      SET stock = stock + ${parsedAdd},
+      SET stock = stock + ${effectiveAdd},
           batch_number = '${sqlEsc(receiveBatch)}',
           expiry_date = '${sqlEsc(receiveExpiry)}',
           imageUrl = '${sqlEsc(nextImg)}'
       WHERE id = ${receiveProduct.id}${bizMatch}
     `;
-    runSql(updatePrimary, `Inventory Receive: Update stock (+${parsedAdd}), batch '${receiveBatch}', expiry '${receiveExpiry}', and image for Product ID #${receiveProduct.id}`);
+    runSql(updatePrimary, `Inventory Receive: Update stock (+${effectiveAdd}), batch '${receiveBatch}', expiry '${receiveExpiry}', and image for Product ID #${receiveProduct.id}`);
     
-    if (parsedAdd > 0) {
+    if (effectiveAdd > 0) {
       // Update store override for the selected targetBranch
       const selectCheck = runSql(`SELECT * FROM store_products WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, 'Override Guard');
       if (selectCheck.success && Array.isArray(selectCheck.data) && selectCheck.data.length > 0) {
         runSql(`
           UPDATE store_products 
-          SET stock = stock + ${parsedAdd} 
+          SET stock = stock + ${effectiveAdd} 
           WHERE product_id = ${receiveProduct.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}
         `, `Inventory Receive: Increase override stock for branch ${targetBranch}`);
       } else {
         runSql(`
           INSERT INTO store_products (id, product_id, store_id, stock, price, business_id)
-          VALUES ('sp_${receiveProduct.id}_${sqlEsc(targetBranch)}', ${receiveProduct.id}, '${sqlEsc(targetBranch)}', ${parsedAdd}, ${receiveProduct.price}, '${sqlEsc(activeBizId)}')
+          VALUES ('sp_${receiveProduct.id}_${sqlEsc(targetBranch)}', ${receiveProduct.id}, '${sqlEsc(targetBranch)}', ${effectiveAdd}, ${receiveProduct.price}, '${sqlEsc(activeBizId)}')
         `, `Inventory Receive: Seed override stock for branch ${targetBranch}`);
+      }
+
+      const totalSpRes = runSql(
+        `SELECT SUM(stock) AS total_stock FROM store_products WHERE product_id = ${receiveProduct.id}${bizMatch}`,
+        'Inventory Receive: Recompute total stock across branches',
+        true
+      );
+      if (totalSpRes.success && Array.isArray(totalSpRes.data) && totalSpRes.data.length > 0 && totalSpRes.data[0].total_stock !== null) {
+        const totalAllBranches = Math.max(0, Number(totalSpRes.data[0].total_stock || 0));
+        runSql(`UPDATE products SET stock = ${totalAllBranches} WHERE id = ${receiveProduct.id}${bizMatch}`, 'Inventory Receive: Sync catalog total stock', true);
       }
       
       // Record a new log for inventory increase inside transactions database (never mutating historical dates)
@@ -1356,6 +1465,16 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
           `, `Reconciliation: Creating branch stock level for active store`);
         }
 
+        const totalSpRes = runSql(
+          `SELECT SUM(stock) AS total_stock FROM store_products WHERE product_id = ${prod.id}${bizMatch}`,
+          'Reconciliation: Recompute total stock across branches',
+          true
+        );
+        if (totalSpRes.success && Array.isArray(totalSpRes.data) && totalSpRes.data.length > 0 && totalSpRes.data[0].total_stock !== null) {
+          const totalAllBranches = Math.max(0, Number(totalSpRes.data[0].total_stock || 0));
+          runSql(`UPDATE products SET stock = ${totalAllBranches} WHERE id = ${prod.id}${bizMatch}`, 'Reconciliation: Sync catalog total stock', true);
+        }
+
         // Insert double-entry journal entry to track capital variance of inventory shrinkage/surplus!
         const valueImpact = Math.abs(variance * prod.cost);
         const refId = `acc_adj_${stocktakeId}_${prod.id}`;
@@ -1626,15 +1745,25 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
           <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-100 animate-fadeIn w-full min-w-0">
             {/* Left Search & Category Filters */}
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto flex-1 min-w-0">
-              <div className="relative flex-1 min-w-[160px] w-full sm:max-w-xs">
-                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
-                  className="w-full pl-8 pr-3 py-1.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold focus:outline-hidden text-slate-800"
-                  placeholder="Search by product name, SKU..."
-                />
+              <div className="relative flex-1 min-w-[160px] w-full sm:max-w-xs flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    className="w-full pl-8 pr-3 py-1.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold focus:outline-hidden text-slate-800"
+                    placeholder="Search by product name, SKU..."
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScannerTarget('catalog_search')}
+                  className="p-1.5 bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 rounded-lg cursor-pointer transition-colors shrink-0"
+                  title="Scan product barcode with camera to search"
+                >
+                  <Camera size={15} />
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
@@ -1707,13 +1836,24 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
               </button>
 
               {!isReadOnly && (
-                <button
-                  onClick={() => setShowAddModal(true)}
-                  className="flex-1 sm:flex-initial justify-center flex items-center gap-1 px-3.5 py-2 bg-indigo-600 active:bg-indigo-700 text-white rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap"
-                >
-                  <Plus size={14} />
-                  <span>NEW ITEM</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setScannerTarget('quick_stock')}
+                    className="flex-1 sm:flex-initial justify-center flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap shadow-xs"
+                    title="Scan barcode with camera to quickly add new stock or receive units onto an existing item"
+                  >
+                    <Camera size={14} />
+                    <span>SCAN STOCK</span>
+                  </button>
+                  <button
+                    onClick={() => setShowAddModal(true)}
+                    className="flex-1 sm:flex-initial justify-center flex items-center gap-1 px-3.5 py-2 bg-indigo-600 active:bg-indigo-700 text-white rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus size={14} />
+                    <span>NEW ITEM</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -1880,13 +2020,23 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                                   </div>
                                   <div className="flex flex-col gap-0.5 col-span-2 sm:col-span-1">
                                     <span className="text-[8px] text-slate-400 font-bold uppercase">SKU / Barcode</span>
-                                    <input
-                                      type="text"
-                                      value={editSku}
-                                      onChange={(e) => setEditSku(e.target.value)}
-                                      className="px-1.5 py-1 text-[10px] border rounded bg-white font-mono text-slate-800 font-semibold"
-                                      placeholder="SKU"
-                                    />
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        value={editSku}
+                                        onChange={(e) => setEditSku(e.target.value)}
+                                        className="flex-1 min-w-0 px-1.5 py-1 text-[10px] border rounded bg-white font-mono text-slate-800 font-semibold"
+                                        placeholder="SKU"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => setScannerTarget('edit_product')}
+                                        className="px-1.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer shrink-0"
+                                        title="Scan barcode with camera"
+                                      >
+                                        <Camera size={12} />
+                                      </button>
+                                    </div>
                                   </div>
                                   {/* Mobile-wrapped Price, Cost, Stock & Category fields so phone users can edit everything in view */}
                                   <div className="flex sm:hidden flex-col gap-0.5">
@@ -1914,8 +2064,9 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                                       <span className="text-[8px] text-slate-400 font-bold uppercase">Stock ({(activeStore || 'MAIN').toUpperCase()})</span>
                                       <input
                                         type="number"
+                                        min="0"
                                         value={editStock}
-                                        onChange={(e) => setEditStock(parseInt(e.target.value) || 0)}
+                                        onChange={(e) => setEditStock(e.target.value)}
                                         className="px-1.5 py-0.5 text-[10px] border rounded bg-white font-mono text-slate-800 font-bold"
                                       />
                                     </div>
@@ -2247,8 +2398,9 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                           ) : (
                             <input
                               type="number"
+                              min="0"
                               value={editStock}
-                              onChange={(e) => setEditStock(parseInt(e.target.value) || 0)}
+                              onChange={(e) => setEditStock(e.target.value)}
                               className="w-16 px-1 py-0.5 border rounded border-indigo-400 text-xs font-bold font-mono"
                             />
                           )
@@ -2496,24 +2648,34 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
               <span className="text-[10px] text-indigo-800 font-black uppercase tracking-wider flex items-center gap-1">
                 🔎 Stocktake List Filtering
               </span>
-              <div className="relative w-full sm:w-80">
-                <Search size={14} className="absolute left-3 top-1/2 transform -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  value={stocktakeSearchText}
-                  onChange={(e) => setStocktakeSearchText(e.target.value)}
-                  placeholder="Quick search products by name, category or SKU..."
-                  className="w-full bg-slate-50 border border-slate-200 pl-9 pr-4 py-1.5 rounded-lg text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-indigo-500 focus:bg-white"
-                />
-                {stocktakeSearchText && (
-                  <button 
-                    type="button" 
-                    onClick={() => setStocktakeSearchText('')} 
-                    className="absolute right-2.5 top-1/2 transform -translate-y-1/2 text-[10px] bg-slate-200 hover:bg-slate-300 rounded px-1 text-slate-600 font-bold"
-                  >
-                    Clear
-                  </button>
-                )}
+              <div className="flex items-center gap-1.5 w-full sm:w-80">
+                <div className="relative flex-1">
+                  <Search size={14} className="absolute left-3 top-1/2 transform -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={stocktakeSearchText}
+                    onChange={(e) => setStocktakeSearchText(e.target.value)}
+                    placeholder="Quick search products by name, category or SKU..."
+                    className="w-full bg-slate-50 border border-slate-200 pl-9 pr-12 py-1.5 rounded-lg text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-indigo-500 focus:bg-white"
+                  />
+                  {stocktakeSearchText && (
+                    <button 
+                      type="button" 
+                      onClick={() => setStocktakeSearchText('')} 
+                      className="absolute right-2.5 top-1/2 transform -translate-y-1/2 text-[10px] bg-slate-200 hover:bg-slate-300 rounded px-1 text-slate-600 font-bold"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setScannerTarget('stocktake_search')}
+                  className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer shrink-0 shadow-xs"
+                  title="Scan barcode with camera to jump to item in Stock-Take"
+                >
+                  <Camera size={15} />
+                </button>
               </div>
             </div>
 
@@ -3053,9 +3215,10 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
       </div>
 
       {/* WIDGET: INTER-STORE STOCK TRANSFER DIALOG MODAL */}
+      {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {showTransferModal && (
-          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 z-50 overflow-y-auto">
+          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 z-[110] overflow-y-auto">
             <motion.div
               initial={{ scale: 0.96, opacity: 0, y: 10 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
@@ -3258,17 +3421,20 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body
+      )}
 
       {/* NEW ITEM CREATION DIALOG MODAL */}
+      {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {showAddModal && (
-          <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 z-[100] select-none">
+          <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 z-[110] select-none">
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg max-h-[82vh] sm:max-h-[78vh] overflow-hidden flex flex-col"
+              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg max-h-[90dvh] overflow-hidden flex flex-col"
             >
               {/* Sticky Modal Header with immediate Save Changes button */}
               <div className="px-4 py-3 bg-slate-900 text-white font-bold text-xs tracking-wider flex justify-between items-center shrink-0 uppercase text-left border-b border-slate-800">
@@ -3335,13 +3501,43 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
 
                     <div className="flex flex-col gap-1">
                       <label className="text-[10px] text-slate-500 font-bold uppercase">SKU / Barcode (Auto if blank)</label>
-                      <input
-                        type="text"
-                        value={newSku}
-                        onChange={(e) => setNewSku(e.target.value)}
-                        placeholder="Auto-generated if left blank"
-                        className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 font-mono"
-                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={newSku}
+                          onChange={(e) => setNewSku(e.target.value)}
+                          placeholder="Scan barcode or auto-generate"
+                          className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setScannerTarget('new_product')}
+                          className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-md text-[11px] font-black uppercase flex items-center gap-1 cursor-pointer shadow-xs shrink-0"
+                          title="Use camera to scan barcode into SKU field"
+                        >
+                          <Camera size={13} />
+                          <span>Scan</span>
+                        </button>
+                      </div>
+                      {matchedExistingForNewSku && (
+                        <div className="mt-1 p-2 bg-amber-50 border border-amber-300 rounded-md flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold text-amber-900 leading-tight">
+                            Barcode matches existing item: <strong>{matchedExistingForNewSku.name}</strong> ({matchedExistingForNewSku.stock} in stock)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const found = matchedExistingForNewSku;
+                              setShowAddModal(false);
+                              setNewSku('');
+                              openReceiveModalForProduct(found);
+                            }}
+                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[9.5px] font-black uppercase cursor-pointer shrink-0"
+                          >
+                            + Receive Stock
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-col gap-1">
@@ -3602,35 +3798,48 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body
+      )}
 
       {/* QUICK RECEIVE / ADD STOCK BATCH MODAL */}
+      {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {showReceiveModal && receiveProduct && (
-          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 z-50 overflow-y-auto select-none">
+          <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 z-[110] select-none">
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
               className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md max-h-[90dvh] overflow-hidden flex flex-col"
             >
-              <div className="p-4 bg-indigo-900 text-white font-bold text-xs tracking-wider flex justify-between items-center shrink-0 uppercase text-left">
-                <span>RECEIVE / UPDATE STOCK: {receiveProduct.name}</span>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    setShowReceiveModal(false);
-                    setReceiveProduct(null);
-                    setReceiveImg('');
-                    setReceiveError(null);
-                  }} 
-                  className="hover:text-amber-400 font-extrabold cursor-pointer"
-                >
-                  ✕
-                </button>
+              <div className="px-4 py-3 bg-indigo-900 text-white font-bold text-xs tracking-wider flex justify-between items-center gap-2 shrink-0 uppercase text-left border-b border-indigo-800">
+                <span className="truncate">RECEIVE / UPDATE: {receiveProduct.name}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleReceiveStockSubmit()}
+                    className="px-2.5 py-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-lg text-[10px] uppercase tracking-wider flex items-center gap-1 cursor-pointer shadow-sm"
+                  >
+                    <Check size={12} /> Save Changes
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={() => {
+                      setShowReceiveModal(false);
+                      setReceiveProduct(null);
+                      setReceiveImg('');
+                      setReceiveError(null);
+                    }} 
+                    className="px-2 py-1 bg-indigo-950/60 hover:bg-indigo-800 hover:text-amber-300 rounded-lg font-extrabold cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
 
-              <form onSubmit={handleReceiveStockSubmit} className="p-5 overflow-y-auto flex flex-col gap-4 text-left">
+              <form onSubmit={handleReceiveStockSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden text-left">
+                <div className="p-4 overflow-y-auto flex-1 min-h-0 flex flex-col gap-3.5">
                 
                 {receiveError && (
                   <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-[11px] font-bold text-rose-700">
@@ -3790,7 +3999,10 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                   )}
                 </div>
 
-                <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 shrink-0">
+                </div>
+
+                {/* ALWAYS-VISIBLE STICKY BOTTOM FOOTER BAR */}
+                <div className="px-4 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -3799,15 +4011,16 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
                       setReceiveImg('');
                       setReceiveError(null);
                     }}
-                    className="px-4 py-2 bg-slate-100 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-200 cursor-pointer"
+                    className="px-4 py-2 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
-                    CANCEL
+                    Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer tracking-wider"
+                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-black uppercase shadow-md cursor-pointer tracking-wider flex items-center gap-1.5"
                   >
-                    {parseInt(receiveQty, 10) === 0 ? 'UPDATE STOCK DETAILS' : 'RECEIVE STOCK UNITS'}
+                    <Check size={14} />
+                    <span>{parseInt(receiveQty, 10) === 0 ? 'Save Stock Details' : 'Save & Receive Stock'}</span>
                   </button>
                 </div>
 
@@ -3815,12 +4028,15 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body
+      )}
 
       {/* MANAGE / EDIT CATEGORIES MODAL */}
+      {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {showCategoryModal && (
-          <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 z-50 select-none">
+          <div className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 z-[110] select-none">
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
@@ -3985,7 +4201,31 @@ export default function InventoryManager({ settings, userRole, activeStore, onNa
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body
+      )}
+
+      <BarcodeScannerModal
+        isOpen={scannerTarget !== 'none'}
+        onClose={() => setScannerTarget('none')}
+        onDetected={handleBarcodeScanned}
+        title={
+          scannerTarget === 'quick_stock'
+            ? 'Quick Stock Barcode Scan'
+            : scannerTarget === 'new_product'
+            ? 'Capture New Item Barcode'
+            : scannerTarget === 'edit_product'
+            ? 'Capture Product Barcode'
+            : scannerTarget === 'stocktake_search'
+            ? 'Scan Item for Stock-Take'
+            : 'Scan Barcode to Search Stock'
+        }
+        subtitle={
+          scannerTarget === 'quick_stock'
+            ? 'Scan an existing barcode to receive stock, or a new barcode to create a product.'
+            : 'Point camera at barcode (EAN/UPC/Code128/QR) to capture automatically.'
+        }
+      />
 
     </div>
   );

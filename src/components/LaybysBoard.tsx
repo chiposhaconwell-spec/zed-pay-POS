@@ -116,7 +116,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     };
   }, []);
 
-  // Installment receipt state variables
+  // Installment receipt & statement modal state variables
   const [activeInstReceipt, setActiveInstReceipt] = useState<any | null>(null);
   const [whatsappPhone, setWhatsappPhone] = useState<string>('');
   const [whatsappSending, setWhatsappSending] = useState(false);
@@ -124,11 +124,25 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
   const [whatsappResult, setWhatsappResult] = useState<WhatsAppPdfDispatchResult | null>(null);
   const [lastCompiledLaybyPdf, setLastCompiledLaybyPdf] = useState<{ doc: jsPDF; filename: string; caption: string } | null>(null);
 
+  const [showStatementModal, setShowStatementModal] = useState(false);
+  const [statementWhatsappPhone, setStatementWhatsappPhone] = useState('');
+  const [statementWhatsappSending, setStatementWhatsappSending] = useState(false);
+  const [statementWhatsappError, setStatementWhatsappError] = useState<string | null>(null);
+  const [statementWhatsappResult, setStatementWhatsappResult] = useState<WhatsAppPdfDispatchResult | null>(null);
+  const [lastCompiledStatementPdf, setLastCompiledStatementPdf] = useState<{ doc: jsPDF; filename: string; caption: string } | null>(null);
+
   useEffect(() => {
     setWhatsappError(null);
     setWhatsappResult(null);
     setLastCompiledLaybyPdf(null);
   }, [activeInstReceipt?.installmentId]);
+
+  useEffect(() => {
+    setShowStatementModal(false);
+    setStatementWhatsappError(null);
+    setStatementWhatsappResult(null);
+    setLastCompiledStatementPdf(null);
+  }, [selectedLayby?.id]);
 
   const getBranchReceiptInfo = (storeId?: string) => {
     const targetId = (storeId || activeStore || '').toLowerCase().trim();
@@ -267,12 +281,21 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     skipAutoExport: boolean = false
   ): { doc: jsPDF; filename: string } | null => {
     try {
+      const currency = settings.currency || 'K';
+      const storeTitle = String(settings.storeName || 'Retail POS').toUpperCase();
+      const itemsList = Array.isArray(receiptData.items)
+        ? receiptData.items.map((it: any) => ({
+            name: String(it?.name || 'Item'),
+            quantity: Math.max(1, Number(it?.quantity ?? 1) || 1),
+            unitPrice: Number(it?.unitPrice ?? it?.price ?? 0) || 0,
+          }))
+        : [];
       const logoToUse = settings.logoUrl || DEFAULT_COMPANY_LOGO;
       const branchInfo = getBranchReceiptInfo(receiptData.storeId);
       // Dynamically expand physical ticket size
-      let ticketHeight = 165;
+      let ticketHeight = 175 + itemsList.length * 8;
       if (Number(receiptData.discountAmount || 0) > 0) ticketHeight += 10;
-      if (logoToUse) ticketHeight += 20;
+      if (logoToUse && !logoToUse.startsWith('data:image/svg+xml')) ticketHeight += 20;
       if (branchInfo.name) ticketHeight += 5;
       if (branchInfo.location) ticketHeight += 5;
       if (branchInfo.phone || branchInfo.email) ticketHeight += 8;
@@ -290,10 +313,11 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
 
       let headingOffset = 10;
 
-      // Draw Company Logo picture
-      if (logoToUse) {
+      // Draw Company Logo picture (skip SVG data URIs that jsPDF cannot rasterize directly)
+      if (logoToUse && !logoToUse.startsWith('data:image/svg+xml')) {
         try {
-          doc.addImage(logoToUse, 'PNG', 32.5, headingOffset, 15, 15);
+          const imgFormat = logoToUse.startsWith('data:image/jpeg') || logoToUse.startsWith('data:image/jpg') ? 'JPEG' : 'PNG';
+          doc.addImage(logoToUse, imgFormat, 32.5, headingOffset, 15, 15);
           headingOffset += 18;
         } catch (err) {
           console.warn("Error rendering logo in PDF, skipping:", err);
@@ -304,7 +328,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       // Overall Company Name
       doc.setFont('times', 'bold');
       doc.setFontSize(13);
-      doc.text(settings.storeName.toUpperCase(), 40, headingOffset, { align: 'center' });
+      doc.text(storeTitle, 40, headingOffset, { align: 'center' });
       headingOffset += 5;
 
       // Transacting Branch Name & Contact Details
@@ -349,11 +373,11 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       
       doc.setFont('times', 'normal');
       doc.setFontSize(7.5);
-      doc.text(`RECEIPT NO: ${receiptData.installmentId}`, 4, headingOffset); headingOffset += 4;
-      doc.text(`CONTRACT ID: ${receiptData.laybyId}`, 4, headingOffset); headingOffset += 4;
-      doc.text(`DATE/TIME: ${new Date(receiptData.createdAt).toLocaleString()}`, 4, headingOffset); headingOffset += 4;
-      doc.text(`CUSTOMER: ${receiptData.customerName}`, 4, headingOffset); headingOffset += 4;
-      doc.text(`PHONE: ${receiptData.customerPhone}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`RECEIPT NO: ${receiptData.installmentId || '-'}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`CONTRACT ID: ${receiptData.laybyId || '-'}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`DATE/TIME: ${new Date(receiptData.createdAt || Date.now()).toLocaleString()}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`CUSTOMER: ${receiptData.customerName || 'Customer'}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`PHONE: ${receiptData.customerPhone || '-'}`, 4, headingOffset); headingOffset += 4;
 
       // Divider
       doc.setDrawColor(200);
@@ -370,13 +394,13 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       headingOffset += 4;
       doc.setFont('helvetica', 'normal');
 
-      receiptData.items.forEach((item: any) => {
+      itemsList.forEach((item: any) => {
         const itemY = headingOffset;
         const nameLines = doc.splitTextToSize(item.name, 35);
         doc.text(nameLines, 4, itemY);
-        doc.text(item.quantity.toString(), 44, itemY, { align: 'center' });
-        doc.text(`${settings.currency}${item.unitPrice.toFixed(2)}`, 58, itemY, { align: 'right' });
-        doc.text(`${settings.currency}${(item.unitPrice * item.quantity).toFixed(2)}`, 76, itemY, { align: 'right' });
+        doc.text(String(item.quantity), 44, itemY, { align: 'center' });
+        doc.text(`${currency}${item.unitPrice.toFixed(2)}`, 58, itemY, { align: 'right' });
+        doc.text(`${currency}${(item.unitPrice * item.quantity).toFixed(2)}`, 76, itemY, { align: 'right' });
         headingOffset += (nameLines.length * 3.5) + 1;
       });
 
@@ -385,33 +409,38 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       headingOffset += 5;
 
       // Outstanding details
+      const totalContractVal = Number(receiptData.totalContractAmount || 0);
+      const amountPaidNow = Number(receiptData.amountPaidThisTime || 0);
+      const totalPaidSoFar = Number(receiptData.totalAmountPaidSoFar || 0);
+      const newBalanceVal = Number(receiptData.newBalance || 0);
+
       if (Number(receiptData.discountAmount || 0) > 0) {
         doc.text('Items Subtotal:', 46, headingOffset, { align: 'right' });
-        doc.text(`${settings.currency}${Number(receiptData.subtotalAmount || receiptData.totalContractAmount).toFixed(2)}`, 76, headingOffset, { align: 'right' });
+        doc.text(`${currency}${Number(receiptData.subtotalAmount || totalContractVal).toFixed(2)}`, 76, headingOffset, { align: 'right' });
         headingOffset += 4;
 
         doc.text('Layby Discount:', 46, headingOffset, { align: 'right' });
-        doc.text(`-${settings.currency}${Number(receiptData.discountAmount || 0).toFixed(2)}`, 76, headingOffset, { align: 'right' });
+        doc.text(`-${currency}${Number(receiptData.discountAmount || 0).toFixed(2)}`, 76, headingOffset, { align: 'right' });
         headingOffset += 4;
       }
 
       doc.text('Total Contract Value:', 46, headingOffset, { align: 'right' });
-      doc.text(`${settings.currency}${receiptData.totalContractAmount.toFixed(2)}`, 76, headingOffset, { align: 'right' });
+      doc.text(`${currency}${totalContractVal.toFixed(2)}`, 76, headingOffset, { align: 'right' });
       headingOffset += 4;
 
       doc.setFont('helvetica', 'bold');
       doc.text('INSTALLMENT PAID:', 46, headingOffset, { align: 'right' });
-      doc.text(`${settings.currency}${receiptData.amountPaidThisTime.toFixed(2)}`, 76, headingOffset, { align: 'right' });
+      doc.text(`${currency}${amountPaidNow.toFixed(2)}`, 76, headingOffset, { align: 'right' });
       headingOffset += 4;
       doc.setFont('helvetica', 'normal');
 
       doc.text('Total Settled So Far:', 46, headingOffset, { align: 'right' });
-      doc.text(`${settings.currency}${receiptData.totalAmountPaidSoFar.toFixed(2)}`, 76, headingOffset, { align: 'right' });
+      doc.text(`${currency}${totalPaidSoFar.toFixed(2)}`, 76, headingOffset, { align: 'right' });
       headingOffset += 4;
 
       doc.setFont('helvetica', 'bold');
       doc.text('NEW BALANCE DUE:', 46, headingOffset, { align: 'right' });
-      doc.text(`${settings.currency}${receiptData.newBalance.toFixed(2)}`, 76, headingOffset, { align: 'right' });
+      doc.text(`${currency}${newBalanceVal.toFixed(2)}`, 76, headingOffset, { align: 'right' });
       headingOffset += 5;
 
       // Divider
@@ -419,8 +448,8 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       headingOffset += 4;
 
       doc.setFontSize(7);
-      doc.text(`Payment Channel: ${receiptData.paymentMethod}`, 4, headingOffset); headingOffset += 4;
-      doc.text(`Served by: ${receiptData.receivedBy}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`Payment Channel: ${receiptData.paymentMethod || 'Cash'}`, 4, headingOffset); headingOffset += 4;
+      doc.text(`Served by: ${receiptData.receivedBy || 'Cashier'}`, 4, headingOffset); headingOffset += 4;
 
       // Render Divider for Footer info
       doc.setDrawColor(200);
@@ -461,6 +490,321 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
     }
   };
 
+  const generateLaybyStatementPdf = (
+    layby: Layby,
+    allInsts: Installment[],
+    skipAutoExport: boolean = false
+  ): { doc: jsPDF; filename: string } | null => {
+    try {
+      const currency = settings.currency || 'K';
+      const storeTitle = String(settings.storeName || 'Retail POS').toUpperCase();
+      const branchInfo = getBranchReceiptInfo(layby.store_id);
+      const pricing = getLaybyPricingSummary(layby);
+      const itemsList = parseItems(layby.items_json);
+      const sortedInsts = [...allInsts].sort(
+        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      );
+
+      const doc = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: 'a4',
+      });
+
+      const ensurePageSpace = (neededMm: number, currentY: number): number => {
+        if (currentY + neededMm > 275) {
+          doc.addPage();
+          return 20;
+        }
+        return currentY;
+      };
+
+      let y = 16;
+
+      // Optional raster logo
+      const logoToUse = settings.logoUrl || '';
+      if (logoToUse && !logoToUse.startsWith('data:image/svg+xml')) {
+        try {
+          const imgFormat = logoToUse.startsWith('data:image/jpeg') || logoToUse.startsWith('data:image/jpg') ? 'JPEG' : 'PNG';
+          doc.addImage(logoToUse, imgFormat, 15, y - 2, 16, 16);
+        } catch {}
+      }
+
+      // Company & Branch Header
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(16);
+      doc.setTextColor(15, 23, 42);
+      doc.text(storeTitle, 105, y, { align: 'center' });
+      y += 6;
+
+      doc.setFontSize(9);
+      if (branchInfo.name) {
+        doc.setTextColor(67, 56, 202);
+        doc.text(`BRANCH: ${branchInfo.name.toUpperCase()}`, 105, y, { align: 'center' });
+        y += 4.5;
+      }
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.setTextColor(71, 85, 105);
+      const contactLine = [
+        branchInfo.location,
+        branchInfo.phone ? `Tel: ${branchInfo.phone}` : '',
+        branchInfo.email ? `Email: ${branchInfo.email}` : '',
+      ].filter(Boolean).join('  •  ');
+      if (contactLine) {
+        doc.text(contactLine, 105, y, { align: 'center' });
+        y += 4.5;
+      }
+      if (settings.tpin) {
+        doc.setFont('helvetica', 'bold');
+        doc.text(`TPIN: ${settings.tpin}`, 105, y, { align: 'center' });
+        y += 4.5;
+      }
+
+      y += 2;
+      doc.setFillColor(15, 23, 42);
+      doc.rect(15, y, 180, 9, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(255, 255, 255);
+      doc.text('LAYBY ACCOUNT STATEMENT & INSTALLMENT HISTORY', 20, y + 6);
+      doc.setFontSize(9);
+      doc.text(`STATUS: ${String(layby.status || 'PENDING').toUpperCase()}`, 190, y + 6, { align: 'right' });
+      y += 14;
+
+      // Client & Contract metadata box
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.rect(15, y, 180, 24, 'FD');
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(8.5);
+
+      doc.setFont('helvetica', 'bold');
+      doc.text('CONTRACT DETAILS', 19, y + 5.5);
+      doc.text('CUSTOMER DETAILS', 110, y + 5.5);
+
+      doc.setFont('helvetica', 'normal');
+      doc.text(`Contract ID: ${layby.id}`, 19, y + 11);
+      doc.text(`Contract Started: ${new Date(layby.created_at).toLocaleDateString()}`, 19, y + 16);
+      doc.text(`Statement Printed: ${new Date().toLocaleString()}`, 19, y + 21);
+
+      doc.text(`Client Name: ${layby.customer_name || 'Customer'}`, 110, y + 11);
+      doc.text(`Phone: ${layby.customer_phone || '-'}`, 110, y + 16);
+      doc.text(`Email: ${layby.customer_email || '-'}`, 110, y + 21);
+      y += 29;
+
+      // Financial Summary Strip
+      const boxWidth = 57;
+      // Box 1: Contract Value
+      doc.setFillColor(248, 250, 252);
+      doc.rect(15, y, boxWidth, 18, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text('NET CONTRACT VALUE', 18, y + 5.5);
+      doc.setFontSize(12);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`${currency}${Number(layby.total_amount || 0).toFixed(2)}`, 18, y + 12.5);
+      if (pricing.discountAmount > 0) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7);
+        doc.text(`Sub ${currency}${pricing.subtotalAmount.toFixed(2)} | Disc -${currency}${pricing.discountAmount.toFixed(2)}`, 18, y + 16.5);
+      }
+
+      // Box 2: Total Paid
+      doc.setFillColor(236, 253, 245);
+      doc.setDrawColor(167, 243, 208);
+      doc.rect(15 + boxWidth + 4.5, y, boxWidth, 18, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(4, 120, 87);
+      doc.text('TOTAL SETTLED SO FAR', 18 + boxWidth + 4.5, y + 5.5);
+      doc.setFontSize(12);
+      doc.text(`${currency}${Number(layby.amount_paid || 0).toFixed(2)}`, 18 + boxWidth + 4.5, y + 12.5);
+
+      // Box 3: Balance Due
+      const isSettled = Number(layby.balance_due || 0) <= 0.01;
+      doc.setFillColor(isSettled ? 236 : 255, isSettled ? 253 : 241, isSettled ? 245 : 242);
+      doc.setDrawColor(isSettled ? 167 : 254, isSettled ? 243 : 205, isSettled ? 208 : 211);
+      doc.rect(15 + (boxWidth + 4.5) * 2, y, boxWidth, 18, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(isSettled ? 4 : 190, isSettled ? 120 : 18, isSettled ? 87 : 60);
+      doc.text('OUTSTANDING BALANCE', 18 + (boxWidth + 4.5) * 2, y + 5.5);
+      doc.setFontSize(12);
+      doc.text(
+        isSettled ? 'FULLY SETTLED' : `${currency}${Number(layby.balance_due || 0).toFixed(2)}`,
+        18 + (boxWidth + 4.5) * 2,
+        y + 12.5
+      );
+      y += 25;
+
+      // Section 1: Reserved Items Table
+      y = ensurePageSpace(25, y);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('RESERVED STOCK ITEMS', 15, y);
+      y += 3;
+
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(15, y, 180, 7, 'FD');
+      doc.setFontSize(8);
+      doc.text('ITEM DESCRIPTION', 18, y + 4.8);
+      doc.text('QTY', 125, y + 4.8, { align: 'center' });
+      doc.text('UNIT PRICE', 155, y + 4.8, { align: 'right' });
+      doc.text('LINE TOTAL', 192, y + 4.8, { align: 'right' });
+      y += 7;
+
+      doc.setFont('helvetica', 'normal');
+      itemsList.forEach((it: any) => {
+        y = ensurePageSpace(8, y);
+        const nameLines = doc.splitTextToSize(String(it.name || 'Item'), 95);
+        const rowH = Math.max(6.5, nameLines.length * 4 + 2.5);
+        doc.setDrawColor(226, 232, 240);
+        doc.line(15, y + rowH, 195, y + rowH);
+        doc.setTextColor(30, 41, 59);
+        doc.text(nameLines, 18, y + 4.5);
+        doc.text(String(it.quantity), 125, y + 4.5, { align: 'center' });
+        doc.text(`${currency}${Number(it.unitPrice || 0).toFixed(2)}`, 155, y + 4.5, { align: 'right' });
+        doc.text(`${currency}${(Number(it.unitPrice || 0) * Number(it.quantity || 1)).toFixed(2)}`, 192, y + 4.5, { align: 'right' });
+        y += rowH;
+      });
+      y += 8;
+
+      // Section 2: Installment Payment History Ledger
+      y = ensurePageSpace(25, y);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`INSTALLMENT PAYMENT HISTORY (${sortedInsts.length} PAYMENTS)`, 15, y);
+      y += 3;
+
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(15, y, 180, 7, 'FD');
+      doc.setFontSize(7.5);
+      doc.text('# / RECEIPT', 18, y + 4.8);
+      doc.text('DATE & TIME', 52, y + 4.8);
+      doc.text('CHANNEL', 92, y + 4.8);
+      doc.text('RECEIVED BY', 124, y + 4.8);
+      doc.text('PAID', 164, y + 4.8, { align: 'right' });
+      doc.text('BALANCE', 192, y + 4.8, { align: 'right' });
+      y += 7;
+
+      doc.setFont('helvetica', 'normal');
+      if (sortedInsts.length === 0) {
+        doc.setTextColor(100, 116, 139);
+        doc.text('No installment payments recorded yet.', 18, y + 5.5);
+        y += 9;
+      } else {
+        let runningPaid = 0;
+        sortedInsts.forEach((inst, idx) => {
+          y = ensurePageSpace(8, y);
+          const amt = Number(inst.amount || 0);
+          runningPaid += amt;
+          const runningBal = Math.max(0, Number((Number(layby.total_amount || 0) - runningPaid).toFixed(2)));
+          doc.setDrawColor(226, 232, 240);
+          doc.line(15, y + 7, 195, y + 7);
+          doc.setTextColor(30, 41, 59);
+          doc.text(`#${idx + 1} (${inst.id})`, 18, y + 4.8);
+          doc.text(new Date(inst.created_at).toLocaleString(), 52, y + 4.8);
+          doc.text(String(inst.payment_method || 'Cash').slice(0, 18), 92, y + 4.8);
+          doc.text(String(inst.received_by || 'Cashier').slice(0, 18), 124, y + 4.8);
+          doc.setTextColor(4, 120, 87);
+          doc.setFont('helvetica', 'bold');
+          doc.text(`+${currency}${amt.toFixed(2)}`, 164, y + 4.8, { align: 'right' });
+          doc.setTextColor(30, 41, 59);
+          doc.setFont('helvetica', 'normal');
+          doc.text(`${currency}${runningBal.toFixed(2)}`, 192, y + 4.8, { align: 'right' });
+          y += 7;
+        });
+      }
+
+      y += 8;
+      if (settings.termsAndConditions) {
+        y = ensurePageSpace(18, y);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.setTextColor(71, 85, 105);
+        doc.text('TERMS & CONDITIONS:', 15, y);
+        y += 4;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        const termLines = doc.splitTextToSize(settings.termsAndConditions, 180);
+        termLines.forEach((line: string) => {
+          y = ensurePageSpace(5, y);
+          doc.text(line, 15, y);
+          y += 3.8;
+        });
+        y += 3;
+      }
+
+      if (settings.receiptFooter) {
+        y = ensurePageSpace(10, y);
+        doc.setFont('helvetica', 'italic');
+        doc.setFontSize(8.5);
+        doc.setTextColor(100, 116, 139);
+        doc.text(settings.receiptFooter, 105, y + 2, { align: 'center' });
+      }
+
+      const filename = `Layby_Statement_${layby.id}.pdf`;
+      if (!skipAutoExport) {
+        exportAndSharePdf(filename, doc);
+      }
+      return { doc, filename };
+    } catch (err) {
+      console.error('Error generating layby statement PDF:', err);
+      return null;
+    }
+  };
+
+  const handleStatementWhatsAppSend = async (phone: string) => {
+    if (!selectedLayby) return;
+    setStatementWhatsappError(null);
+    setStatementWhatsappResult(null);
+
+    if (!phone.trim()) {
+      setStatementWhatsappError('Please enter a valid WhatsApp phone number.');
+      return;
+    }
+
+    const compiled = generateLaybyStatementPdf(selectedLayby, installments, true);
+    if (!compiled) {
+      setStatementWhatsappError('Failed to compile layby statement PDF.');
+      return;
+    }
+
+    const currency = settings.currency || 'K';
+    const balText = Number(selectedLayby.balance_due || 0) <= 0.01
+      ? 'FULLY SETTLED'
+      : `${currency}${Number(selectedLayby.balance_due || 0).toFixed(2)} due`;
+    const caption = `Layby Statement #${selectedLayby.id} • Paid: ${currency}${Number(selectedLayby.amount_paid || 0).toFixed(2)} • Balance: ${balText}`;
+
+    setLastCompiledStatementPdf({ doc: compiled.doc, filename: compiled.filename, caption });
+    setStatementWhatsappSending(true);
+    try {
+      const result = await dispatchPdfToWhatsApp({
+        phone,
+        filename: compiled.filename,
+        doc: compiled.doc,
+        storeName: settings.storeName,
+        caption,
+      });
+      if (!result.success) {
+        setStatementWhatsappError(result.error || 'Could not dispatch statement PDF to WhatsApp.');
+        return;
+      }
+      setStatementWhatsappResult(result);
+    } catch (err: any) {
+      setStatementWhatsappError(err?.message || 'Unexpected error preparing statement PDF.');
+    } finally {
+      setStatementWhatsappSending(false);
+    }
+  };
+
   const loadData = () => {
     const activeBizId = getActiveBusinessId();
     const bizCond = activeBizId ? `business_id = '${sqlEsc(activeBizId)}'` : `(business_id IS NULL OR business_id = '')`;
@@ -472,12 +816,14 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       setLaybys(res.data);
     }
     
+    const effectiveStore = activeStore || getActiveStoreId(undefined, activeBizId);
+    const effectiveStoreNorm = String(effectiveStore || '').trim().toLowerCase();
     const spAllRes = runSql(`SELECT product_id, store_id, stock, price FROM store_products WHERE ${bizCond}`, 'Layby: Check branch stock map', true);
     const spList = (spAllRes.success && Array.isArray(spAllRes.data)) ? spAllRes.data : [];
     const prodRes = runSql(`SELECT * FROM products WHERE ${bizCond}`, 'Layby: Load stock catalog');
     if (prodRes.success && Array.isArray(prodRes.data)) {
       const branchProds = prodRes.data.map((p: any) => {
-        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id) === String(activeStore));
+        const override = spList.find((sp: any) => Number(sp.product_id) === Number(p.id) && String(sp.store_id || '').trim().toLowerCase() === effectiveStoreNorm);
         const hasAnyBranchRecord = spList.some((sp: any) => Number(sp.product_id) === Number(p.id));
         return {
           ...p,
@@ -774,8 +1120,21 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       // Decrement physical warehouse stock instantly to reserve items in the selected branch
       const bizMatch = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
       selectedItems.forEach((x) => {
+        if (Number(x.is_service || 0) === 1) return;
         runSql(`UPDATE products SET stock = stock - ${x.quantity} WHERE id = ${x.id}${bizMatch}`, `Layby: Reserve stock item ${x.sku}`);
-        runSql(`UPDATE store_products SET stock = stock - ${x.quantity} WHERE product_id = ${x.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, `Layby: Reserve branch stock in ${targetBranch}`);
+        const checkSp = runSql(
+          `SELECT id FROM store_products WHERE product_id = ${x.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`,
+          'Layby: Check branch stock row',
+          true
+        );
+        if (checkSp.success && Array.isArray(checkSp.data) && checkSp.data.length > 0) {
+          runSql(`UPDATE store_products SET stock = stock - ${x.quantity} WHERE product_id = ${x.id} AND store_id = '${sqlEsc(targetBranch)}'${bizMatch}`, `Layby: Reserve branch stock in ${targetBranch}`);
+        } else {
+          runSql(
+            `INSERT INTO store_products (id, product_id, store_id, stock, price, business_id) VALUES ('sp_${x.id}_${sqlEsc(targetBranch)}', ${x.id}, '${sqlEsc(targetBranch)}', ${Math.max(0, Number(x.stock || 0) - x.quantity)}, ${Number(x.price || 0)}, '${sqlEsc(activeBizId)}')`,
+            `Layby: Provision branch stock in ${targetBranch}`
+          );
+        }
       });
 
       // Clear layout
@@ -1027,7 +1386,14 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
 
   const parseItems = (itemsJson: string) => {
     try {
-      return JSON.parse(itemsJson);
+      const parsed = JSON.parse(itemsJson);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((it: any) => ({
+        ...it,
+        name: String(it?.name || 'Item'),
+        quantity: Math.max(1, Number(it?.quantity ?? 1) || 1),
+        unitPrice: Number(it?.unitPrice ?? it?.price ?? 0) || 0,
+      }));
     } catch {
       return [];
     }
@@ -1035,13 +1401,16 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
 
   const handlePrintLaybyReceipt = () => {
     if (!selectedLayby) return;
-    
-    // Play sound click and load interactive receipt popup print view
-    safeSystemPrint();
+    setActiveInstReceipt(null);
+    setStatementWhatsappPhone(selectedLayby.customer_phone || '');
+    setStatementWhatsappError(null);
+    setStatementWhatsappResult(null);
+    setShowStatementModal(true);
+    generateLaybyStatementPdf(selectedLayby, installments, false);
   };
 
   return (
-    <div className="flex-1 flex overflow-hidden flex-col bg-slate-50 relative">
+    <div className="flex-1 flex overflow-hidden print:overflow-visible print:block flex-col bg-slate-50 relative">
       
       {/* Module Title Header area */}
       <div className="px-5 py-4 bg-white border-b border-slate-200 flex flex-wrap justify-between items-center gap-3">
@@ -1877,14 +2246,14 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
       {/* INSTALMENT RECEIPT CONFIRMATION MODAL */}
       <AnimatePresence>
         {activeInstReceipt && (
-          <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 overflow-y-auto">
+          <div className="absolute inset-0 print:static print:bg-white print:p-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 overflow-y-auto print:overflow-visible">
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden flex flex-col"
+              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden print:overflow-visible print:shadow-none print:border-0 print:max-w-full print:transform-none flex flex-col"
             >
-              <div className="p-3.5 bg-emerald-600 text-white font-bold text-xs tracking-wider flex justify-between items-center shrink-0 uppercase font-sans">
+              <div className="p-3.5 bg-emerald-600 text-white font-bold text-xs tracking-wider flex justify-between items-center shrink-0 uppercase font-sans print:hidden">
                 <span className="flex items-center gap-1.5">
                   <CheckCircle size={14} />
                   Installment Recorded Successfully
@@ -1897,14 +2266,14 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                 </button>
               </div>
 
-              <div className="p-4 flex flex-col gap-3 text-left overflow-y-auto max-h-[75vh]">
+              <div className="p-4 print:p-0 flex flex-col gap-3 text-left overflow-y-auto print:overflow-visible max-h-[75vh] print:max-h-none">
                 <div className="text-center pb-2 border-b border-dashed border-slate-200">
                   <p className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider">Installment Contribution Receipt</p>
                   <p className="text-[10px] font-mono text-slate-500 mt-0.5 font-bold">{activeInstReceipt.installmentId}</p>
                 </div>
 
                 {/* Simulated Paper Invoice Ticket */}
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-col gap-2.5 font-sans shadow-sm">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-col gap-2.5 font-sans shadow-sm document-print-section">
                   <div className="text-center border-b border-slate-200 pb-1.5 flex flex-col items-center gap-0.5">
                     {(settings.logoUrl || DEFAULT_COMPANY_LOGO) && (
                       <img src={settings.logoUrl || DEFAULT_COMPANY_LOGO} alt="Company Logo" className="max-h-10 object-contain mb-1" referrerPolicy="no-referrer" />
@@ -1960,7 +2329,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                       {activeInstReceipt.items.map((it: any, i: number) => (
                         <div key={i} className="flex justify-between items-center text-[10px] pt-1 text-slate-650">
                           <span>{it.name} x{it.quantity}</span>
-                          <span className="font-mono text-slate-500">{settings.currency}{(it.unitPrice * it.quantity).toFixed(2)}</span>
+                          <span className="font-mono text-slate-500">{settings.currency}{(Number(it.unitPrice ?? it.price ?? 0) * Number(it.quantity ?? 1)).toFixed(2)}</span>
                         </div>
                       ))}
                     </div>
@@ -1982,28 +2351,28 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                     )}
                     <div className="flex justify-between items-center text-[10px] text-slate-550">
                       <span>Total Contract Value:</span>
-                      <span className="font-mono font-bold text-slate-700">{settings.currency}{activeInstReceipt.totalContractAmount.toFixed(2)}</span>
+                      <span className="font-mono font-bold text-slate-700">{settings.currency}{Number(activeInstReceipt.totalContractAmount || 0).toFixed(2)}</span>
                     </div>
 
                     <div className="flex justify-between items-center bg-emerald-50 text-emerald-800 px-2 py-1 rounded-lg border border-dashed border-emerald-250 my-1">
                       <span className="text-[10px] font-black uppercase">Installment Paid:</span>
-                      <strong className="font-mono text-[12px] font-black text-emerald-700">+{settings.currency}{activeInstReceipt.amountPaidThisTime.toFixed(2)}</strong>
+                      <strong className="font-mono text-[12px] font-black text-emerald-700">+{settings.currency}{Number(activeInstReceipt.amountPaidThisTime || 0).toFixed(2)}</strong>
                     </div>
 
                     <div className="flex justify-between items-center text-[10px] text-slate-550">
                       <span>Cumulative Settled So Far:</span>
-                      <span className="font-mono font-semibold text-slate-700">{settings.currency}{activeInstReceipt.totalAmountPaidSoFar.toFixed(2)}</span>
+                      <span className="font-mono font-semibold text-slate-700">{settings.currency}{Number(activeInstReceipt.totalAmountPaidSoFar || 0).toFixed(2)}</span>
                     </div>
 
                     <div className="flex justify-between items-center text-[10px] text-slate-550 border-b border-slate-100 pb-0.5">
                       <span>Previous Outstanding Balance:</span>
-                      <span className="font-mono font-semibold text-slate-505">{settings.currency}{activeInstReceipt.previousBalance.toFixed(2)}</span>
+                      <span className="font-mono font-semibold text-slate-505">{settings.currency}{Number(activeInstReceipt.previousBalance || 0).toFixed(2)}</span>
                     </div>
 
                     <div className={`flex justify-between items-center px-2 py-1.5 rounded-lg mt-1 ${activeInstReceipt.newBalance <= 0.01 ? 'bg-emerald-100 text-emerald-900 border border-emerald-300' : 'bg-red-50 text-rose-950 border border-rose-150'}`}>
                       <span className="text-[10px] font-extrabold uppercase">NEW OUTSTANDING BALANCE:</span>
                       <strong className="font-mono text-[13px] font-black text-rose-700">
-                        {activeInstReceipt.newBalance <= 0.01 ? '✓ FULLY SETTLED' : `${settings.currency}${activeInstReceipt.newBalance.toFixed(2)}`}
+                        {activeInstReceipt.newBalance <= 0.01 ? '✓ FULLY SETTLED' : `${settings.currency}${Number(activeInstReceipt.newBalance || 0).toFixed(2)}`}
                       </strong>
                     </div>
                   </div>
@@ -2021,7 +2390,7 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                 </div>
 
                 {/* WhatsApp Share Form */}
-                <div className="bg-indigo-50 border border-indigo-150 rounded-xl p-2.5 flex flex-col gap-1.5">
+                <div className="bg-indigo-50 border border-indigo-150 rounded-xl p-2.5 flex flex-col gap-1.5 print:hidden">
                   <div className="flex items-center gap-1.5 select-none text-[9px] text-indigo-800 font-extrabold uppercase">
                     <span>📱 Send PDF Receipt via WhatsApp</span>
                   </div>
@@ -2094,21 +2463,278 @@ export default function LaybysBoard({ settings, activeStore = '', onTriggerSales
                 </div>
 
                 {/* Action buttons */}
-                <div className="grid grid-cols-2 gap-2 mt-1">
+                <div className="grid grid-cols-3 gap-2 mt-1 print:hidden">
                   <button
                     type="button"
                     onClick={() => generateInstPdfReceipt(activeInstReceipt)}
                     className="flex items-center justify-center gap-1 py-1.5 px-2 border border-slate-250 hover:bg-slate-50 text-slate-700 rounded-lg text-[10px] font-black cursor-pointer transition-all uppercase"
                   >
-                    <Printer size={11} className="text-slate-500" />
-                    Download PDF
+                    <Download size={11} className="text-slate-500" />
+                    PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => safeSystemPrint()}
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black cursor-pointer transition-all uppercase"
+                  >
+                    <Printer size={11} />
+                    Print
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveInstReceipt(null)}
                     className="py-1.5 px-2 bg-slate-900 hover:bg-slate-850 text-white rounded-lg text-[10px] font-black tracking-wider text-center cursor-pointer shadow-3xs transition-all uppercase"
                   >
-                    Close Receipt
+                    Close
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* LAYBY ACCOUNT STATEMENT PDF & PRINT PREVIEW MODAL */}
+      <AnimatePresence>
+        {showStatementModal && selectedLayby && (
+          <div className="fixed inset-0 print:static print:bg-white print:p-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <motion.div
+              initial={{ scale: 0.94, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.94, opacity: 0 }}
+              className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden print:overflow-visible print:shadow-none print:border-0 print:max-w-full print:max-h-none print:transform-none flex flex-col max-h-[90vh]"
+            >
+              <div className="p-3.5 bg-slate-900 text-white font-bold text-xs tracking-wider flex justify-between items-center print:hidden">
+                <span className="flex items-center gap-1.5">
+                  <Receipt size={15} />
+                  Layby Account Statement ({selectedLayby.id})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowStatementModal(false)}
+                  className="hover:text-amber-300 px-2 py-1 rounded font-extrabold cursor-pointer transition-colors"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="p-4 print:p-0 flex flex-col gap-3 text-left overflow-y-auto print:overflow-visible">
+                {(() => {
+                  const pricing = getLaybyPricingSummary(selectedLayby);
+                  const branchInfo = getBranchReceiptInfo(selectedLayby.store_id);
+                  const statementItems = parseItems(selectedLayby.items_json);
+                  const chronoInsts = [...installments].sort(
+                    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+                  );
+                  let runningPaid = 0;
+
+                  return (
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col gap-3 font-sans shadow-sm document-print-section">
+                      <div className="text-center border-b border-slate-200 pb-2 flex flex-col items-center gap-0.5">
+                        {(settings.logoUrl || DEFAULT_COMPANY_LOGO) && (
+                          <img src={settings.logoUrl || DEFAULT_COMPANY_LOGO} alt="Company Logo" className="max-h-10 object-contain mb-1" referrerPolicy="no-referrer" />
+                        )}
+                        <h5 className="font-extrabold text-[13px] text-slate-900 uppercase tracking-tight">{settings.storeName}</h5>
+                        {branchInfo.name && (
+                          <span className="text-[9px] font-bold text-indigo-800 uppercase">Branch: {branchInfo.name}</span>
+                        )}
+                        {branchInfo.location && (
+                          <span className="text-[8.5px] text-slate-600">{branchInfo.location}</span>
+                        )}
+                        {(branchInfo.phone || branchInfo.email) && (
+                          <span className="text-[8px] text-slate-500 font-mono">
+                            {[branchInfo.phone ? `Tel: ${branchInfo.phone}` : '', branchInfo.email].filter(Boolean).join(' | ')}
+                          </span>
+                        )}
+                        {settings.tpin && (
+                          <span className="text-[8px] font-bold text-slate-500 font-mono">TPIN: {settings.tpin}</span>
+                        )}
+                        <p className="text-[10px] font-black text-slate-800 uppercase tracking-wider mt-1">
+                          LAYBY ACCOUNT STATEMENT
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-600 border-b border-slate-200 pb-2">
+                        <div>
+                          <span className="text-[8px] text-slate-400 font-bold uppercase block">Contract ID</span>
+                          <strong className="font-mono text-slate-800">{selectedLayby.id} ({selectedLayby.status})</strong>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[8px] text-slate-400 font-bold uppercase block">Statement Date</span>
+                          <strong className="font-mono text-slate-800">{new Date().toLocaleDateString()}</strong>
+                        </div>
+                        <div>
+                          <span className="text-[8px] text-slate-400 font-bold uppercase block">Customer</span>
+                          <strong className="text-slate-800">{selectedLayby.customer_name}</strong>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[8px] text-slate-400 font-bold uppercase block">Phone</span>
+                          <strong className="font-mono text-slate-800">{selectedLayby.customer_phone}</strong>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-center">
+                        <div className="bg-white border border-slate-200 rounded-lg p-2">
+                          <span className="text-[8px] text-slate-400 font-bold uppercase block">Net Total</span>
+                          <strong className="text-[11px] font-mono text-slate-800">{settings.currency}{Number(selectedLayby.total_amount || 0).toFixed(2)}</strong>
+                          {pricing.discountAmount > 0 && (
+                            <span className="block text-[8px] text-rose-600 font-mono">Disc -{settings.currency}{pricing.discountAmount.toFixed(2)}</span>
+                          )}
+                        </div>
+                        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-2">
+                          <span className="text-[8px] text-emerald-700 font-bold uppercase block">Total Paid</span>
+                          <strong className="text-[11px] font-mono text-emerald-800">{settings.currency}{Number(selectedLayby.amount_paid || 0).toFixed(2)}</strong>
+                        </div>
+                        <div className="bg-rose-50 border border-rose-200 rounded-lg p-2">
+                          <span className="text-[8px] text-rose-700 font-bold uppercase block">Balance Due</span>
+                          <strong className="text-[11px] font-mono text-rose-800">
+                            {selectedLayby.balance_due <= 0.01 ? 'SETTLED' : `${settings.currency}${Number(selectedLayby.balance_due || 0).toFixed(2)}`}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-[8px] text-slate-400 font-black uppercase block mb-1">Reserved Items</span>
+                        <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
+                          {statementItems.map((it: any, i: number) => (
+                            <div key={i} className="flex justify-between items-center text-[10px] py-1 text-slate-700">
+                              <span>{it.name} x{it.quantity}</span>
+                              <span className="font-mono">{settings.currency}{(Number(it.unitPrice || 0) * Number(it.quantity || 1)).toFixed(2)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-[8px] text-slate-400 font-black uppercase block mb-1">Installment Ledger ({chronoInsts.length})</span>
+                        <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
+                          {chronoInsts.length === 0 ? (
+                            <p className="text-[10px] text-slate-400 py-2 text-center">No installment payments recorded.</p>
+                          ) : (
+                            chronoInsts.map((inst, idx) => {
+                              runningPaid += Number(inst.amount || 0);
+                              const bal = Math.max(0, Number((Number(selectedLayby.total_amount || 0) - runningPaid).toFixed(2)));
+                              return (
+                                <div key={inst.id} className="flex justify-between items-center text-[9.5px] py-1.5">
+                                  <div>
+                                    <p className="font-bold text-slate-700">#{idx + 1} • {inst.payment_method}</p>
+                                    <p className="text-[8px] text-slate-400">{new Date(inst.created_at).toLocaleString()} • {inst.received_by}</p>
+                                  </div>
+                                  <div className="text-right font-mono">
+                                    <p className="font-bold text-emerald-700">+{settings.currency}{Number(inst.amount || 0).toFixed(2)}</p>
+                                    <p className="text-[8px] text-slate-500">Bal: {settings.currency}{bal.toFixed(2)}</p>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+
+                      {settings.termsAndConditions && (
+                        <div className="border-t border-dashed border-slate-200 pt-1.5 text-[8px] text-slate-500">
+                          <span className="font-bold uppercase block">Terms & Conditions</span>
+                          <p className="whitespace-pre-line font-mono">{settings.termsAndConditions}</p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* WhatsApp Statement Share */}
+                <div className="bg-indigo-50 border border-indigo-150 rounded-xl p-2.5 flex flex-col gap-1.5 print:hidden">
+                  <div className="flex items-center gap-1.5 select-none text-[9px] text-indigo-800 font-extrabold uppercase">
+                    <span>📱 Send Statement PDF via WhatsApp</span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="tel"
+                      value={statementWhatsappPhone}
+                      onChange={(e) => { setStatementWhatsappPhone(e.target.value); setStatementWhatsappError(null); }}
+                      placeholder="e.g. +260977XXXXXX"
+                      className="flex-1 bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs text-slate-800 font-semibold focus:outline-indigo-500 font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={statementWhatsappSending}
+                      onClick={() => handleStatementWhatsAppSend(statementWhatsappPhone)}
+                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-[10px] font-black cursor-pointer transition-colors uppercase inline-flex items-center gap-1"
+                    >
+                      <Send size={10} />
+                      {statementWhatsappSending ? 'Preparing...' : 'Send PDF'}
+                    </button>
+                  </div>
+                  {statementWhatsappError && (
+                    <p className="text-[10px] font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
+                      {statementWhatsappError}
+                    </p>
+                  )}
+                  {statementWhatsappResult && statementWhatsappResult.success && (
+                    <div className="bg-white border border-emerald-200 rounded-lg p-2 flex flex-col gap-1.5 text-[10px]">
+                      <span className="font-bold text-emerald-800">
+                        {statementWhatsappResult.mode === 'cloud_api'
+                          ? `✓ Statement (${statementWhatsappResult.filename}) sent to +${statementWhatsappResult.phone}.`
+                          : `✓ Statement (${statementWhatsappResult.filename}) ready for +${statementWhatsappResult.phone}.`}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {statementWhatsappResult.whatsappUrl && (
+                          <a
+                            href={statementWhatsappResult.whatsappUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-black uppercase inline-flex items-center gap-1"
+                          >
+                            <Send size={9} /> Open WhatsApp
+                          </a>
+                        )}
+                        {statementWhatsappResult.canShareFile && lastCompiledStatementPdf && (
+                          <button
+                            type="button"
+                            onClick={() => sharePdfFileDirectly(lastCompiledStatementPdf.filename, lastCompiledStatementPdf.doc, lastCompiledStatementPdf.caption)}
+                            className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-black uppercase cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Share2 size={9} /> Share PDF
+                          </button>
+                        )}
+                        {statementWhatsappResult.pdfUrl && (
+                          <a
+                            href={statementWhatsappResult.pdfUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold inline-flex items-center gap-1"
+                          >
+                            <Download size={9} /> View PDF
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Action buttons */}
+                <div className="grid grid-cols-3 gap-2 print:hidden">
+                  <button
+                    type="button"
+                    onClick={() => generateLaybyStatementPdf(selectedLayby, installments, false)}
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 border border-slate-250 hover:bg-slate-50 text-slate-700 rounded-lg text-[10px] font-black cursor-pointer transition-all uppercase"
+                  >
+                    <Download size={11} className="text-slate-500" />
+                    Download PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => safeSystemPrint()}
+                    className="flex items-center justify-center gap-1 py-1.5 px-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black cursor-pointer transition-all uppercase"
+                  >
+                    <Printer size={11} />
+                    Print
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowStatementModal(false)}
+                    className="py-1.5 px-2 bg-slate-900 hover:bg-slate-850 text-white rounded-lg text-[10px] font-black tracking-wider text-center cursor-pointer transition-all uppercase"
+                  >
+                    Close
                   </button>
                 </div>
               </div>

@@ -88,6 +88,7 @@ export interface StoreSettings {
   printerName?: string;
   printerInterface?: string;
   printerStatus?: 'Linked' | 'Not Linked';
+  autoPrintReceipt?: boolean;
   customPaymentMethods?: CustomPaymentMethod[];
   zraConfig?: ZraConfig;
 }

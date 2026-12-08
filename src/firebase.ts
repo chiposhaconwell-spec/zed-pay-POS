@@ -82,6 +82,11 @@ import {
   saveDurableReceiptLocally,
   buildEntityKey,
   isSimulatedFirestoreFailureMode,
+  isValidProductImageUrl,
+  recordKnownProductImage,
+  resolveKnownProductImage,
+  parseExplicitStockQuantity,
+  resolveProtectedStockQuantity,
   type SyncQueueEntry,
 } from './services/offlineSyncEngine';
 
@@ -1159,34 +1164,50 @@ export function syncSaleToFirestoreOfflineSafe(params: {
       const prodIdNum = parseInt(prod.id as any, 10) || 1;
       const prodDocId = sanitizeIdForFirestore(prodIdNum, 'prod');
       const prodRef = doc(db, 'businesses', safeBizId, 'products', prodDocId);
-      const nextStock = parseInt(prod.stock as any, 10) || 0;
+      const localProdRowRes = runSql(
+        `SELECT stock FROM products WHERE id = ${prodIdNum} AND business_id = '${sqlEsc(rawBizId)}' LIMIT 1`,
+        'Firestore Sale Sync: Read catalog stock',
+        true
+      );
+      const localProdRow =
+        localProdRowRes.success && Array.isArray(localProdRowRes.data) && localProdRowRes.data.length > 0
+          ? localProdRowRes.data[0]
+          : null;
+      const parsedLocalProdStock = localProdRow ? parseExplicitStockQuantity(localProdRow.stock) : null;
+      const parsedParamProdStock = parseExplicitStockQuantity(prod.stock);
+      const nextStock = parsedLocalProdStock !== null ? parsedLocalProdStock : parsedParamProdStock;
 
-      if (isOwner) {
-        void setDoc(prodRef, {
-          id: prodIdNum,
-          business_id: safeBizId,
-          store_id: safeStoreId,
-          ownerUid: currentUid,
-          name: String(prod.name || 'Item').slice(0, 250),
-          description: String(prod.description || '').slice(0, 4000),
-          sku: String(prod.sku || `SKU-${prodIdNum}`).slice(0, 100),
-          category: String(prod.category || 'General').slice(0, 100),
-          price: Math.max(0, parseFloat(prod.price as any) || 0.0),
-          cost: Math.max(0, parseFloat(prod.cost as any) || 0.0),
-          stock: nextStock,
-          imageUrl: String(prod.imageUrl || '').slice(0, 290000),
-          is_service: parseInt(prod.is_service as any, 10) || 0,
-          batch_number: String(prod.batch_number || '').slice(0, 100),
-          expiry_date: String(prod.expiry_date || '').slice(0, 100),
-        }).catch((err) => {
-          if (isNetworkOrOfflineAuthError(err)) {
-            lastAuthNetworkFailureAt = Date.now();
-            void setFirestoreOfflineMode();
-          }
-        });
-      } else {
-        // Tier 2 Member Update: only touch stock count while keeping ownerUid untouched
-        void updateDoc(prodRef, { stock: nextStock }).catch(() => {});
+      if (nextStock !== null) {
+        if (isOwner) {
+          const safeProdImage = resolveKnownProductImage(rawBizId, prodIdNum, prod.imageUrl).slice(0, 290000);
+          void updateDoc(prodRef, { stock: nextStock }).catch((err) => {
+            if (err?.code === 'not-found') {
+              void setDoc(prodRef, {
+                id: prodIdNum,
+                business_id: safeBizId,
+                store_id: safeStoreId,
+                ownerUid: currentUid,
+                name: String(prod.name || 'Item').slice(0, 250),
+                description: String(prod.description || '').slice(0, 4000),
+                sku: String(prod.sku || `SKU-${prodIdNum}`).slice(0, 100),
+                category: String(prod.category || 'General').slice(0, 100),
+                price: Math.max(0, parseFloat(prod.price as any) || 0.0),
+                cost: Math.max(0, parseFloat(prod.cost as any) || 0.0),
+                stock: nextStock,
+                imageUrl: safeProdImage,
+                is_service: parseInt(prod.is_service as any, 10) || 0,
+                batch_number: String(prod.batch_number || '').slice(0, 100),
+                expiry_date: String(prod.expiry_date || '').slice(0, 100),
+              }).catch(() => {});
+            } else if (isNetworkOrOfflineAuthError(err)) {
+              lastAuthNetworkFailureAt = Date.now();
+              void setFirestoreOfflineMode();
+            }
+          });
+        } else {
+          // Tier 2 Member Update: only touch stock count while keeping ownerUid untouched
+          void updateDoc(prodRef, { stock: nextStock }).catch(() => {});
+        }
       }
 
       const spDocId = sanitizeIdForFirestore(`sp_${prodIdNum}_${safeStoreId}`, 'sp');
@@ -1196,14 +1217,15 @@ export function syncSaleToFirestoreOfflineSafe(params: {
         true
       );
       const spRow = localSp.success && Array.isArray(localSp.data) && localSp.data.length > 0 ? localSp.data[0] : null;
-      const spStock = spRow ? parseInt(spRow.stock as any, 10) || 0 : nextStock;
+      const parsedSpRowStock = spRow ? parseExplicitStockQuantity(spRow.stock) : null;
+      const spStock = parsedSpRowStock !== null ? parsedSpRowStock : nextStock;
       const spPrice = spRow
         ? Math.max(0, parseFloat(spRow.price as any) || 0.0)
         : Math.max(0, parseFloat(prod.price as any) || 0.0);
 
-      const spRef = doc(db, 'businesses', safeBizId, 'store_products', spDocId);
-      if (isOwner) {
-        void setDoc(spRef, {
+      if (spStock !== null) {
+        const spRef = doc(db, 'businesses', safeBizId, 'store_products', spDocId);
+        const spCreatePayload = {
           id: spDocId,
           product_id: prodIdNum,
           business_id: safeBizId,
@@ -1212,17 +1234,18 @@ export function syncSaleToFirestoreOfflineSafe(params: {
           stock: spStock,
           price: spPrice,
           updatedAt: serverTimestamp(),
+        };
+        void updateDoc(spRef, {
+          stock: spStock,
+          updatedAt: serverTimestamp(),
         }).catch((err) => {
-          if (isNetworkOrOfflineAuthError(err)) {
+          if (err?.code === 'not-found') {
+            void setDoc(spRef, spCreatePayload).catch(() => {});
+          } else if (isNetworkOrOfflineAuthError(err)) {
             lastAuthNetworkFailureAt = Date.now();
             void setFirestoreOfflineMode();
           }
         });
-      } else {
-        void updateDoc(spRef, {
-          stock: spStock,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
       }
     }
   } catch (err) {
@@ -2216,16 +2239,15 @@ export async function purgeBusinessFromFirestoreAndStorage(businessId: string): 
 
 let purgedDeletedIdsThisSession = new Set<string>();
 async function purgeAllDeletedBusinessesFromCloudOnce(): Promise<void> {
-  if (!auth.currentUser) return;
+  // Application startup/updates must NEVER automatically reset or delete Firestore collections.
+  // Only purge local shadow rows for explicitly deleted IDs; Firestore business deletion is strictly
+  // restricted to explicit Super Admin hard-delete actions.
   const deletedIds = Array.from(getDeletedBusinessIds()).filter(
     (id) => id && id !== 'default_biz' && id !== '__latest__' && id !== '__global__'
   );
   for (const delId of deletedIds) {
     purgeBusinessFromLocalDatabase(delId);
-    if (purgedDeletedIdsThisSession.has(delId)) continue;
     purgedDeletedIdsThisSession.add(delId);
-    void purgeBusinessFromFirestoreAndStorage(delId);
-    void deleteBusinessFromServer(delId);
   }
 }
 
@@ -2775,16 +2797,34 @@ export async function backupToCloud(
     })
   );
 
-  // Preload existing remote subcollection ownerUid maps IN PARALLEL so co-owners preserve immutable ownerUid on updates
-  const fetchExistingOwnerMap = async (subcol: string): Promise<Map<string, { ref: any; ownerUid: string }>> => {
-    const map = new Map<string, { ref: any; ownerUid: string }>();
+  // Preload existing remote subcollection ownerUid, stock, imageUrl & ledger records IN PARALLEL
+  // so co-owners preserve immutable ownerUid and sync NEVER resets collections or silently zeroes existing stock
+  const fetchExistingOwnerMap = async (
+    subcol: string
+  ): Promise<Map<string, { ref: any; ownerUid: string; imageUrl?: string; stock?: number; records?: any[] }>> => {
+    const map = new Map<string, { ref: any; ownerUid: string; imageUrl?: string; stock?: number; records?: any[] }>();
     if (!isOnline || isFirestoreNetworkDisabled) return map;
     try {
       const snap = await getDocs(
         query(collection(db, 'businesses', safeBizId, subcol), where('business_id', '==', safeBizId))
       );
       snap.docs.forEach((d) => {
-        map.set(d.id, { ref: d.ref, ownerUid: String(d.data()?.ownerUid || resolvedParentOwnerUid) });
+        const data = d.data() || {};
+        const remoteStock =
+          subcol === 'products' || subcol === 'store_products'
+            ? parseExplicitStockQuantity(data.stock)
+            : null;
+        map.set(d.id, {
+          ref: d.ref,
+          ownerUid: String(data.ownerUid || resolvedParentOwnerUid),
+          ...(subcol === 'products' && isValidProductImageUrl(data.imageUrl)
+            ? { imageUrl: String(data.imageUrl) }
+            : {}),
+          ...(remoteStock !== null ? { stock: remoteStock } : {}),
+          ...(subcol === 'ledgers' && Array.isArray(data.records)
+            ? { records: data.records }
+            : {}),
+        });
       });
     } catch {}
     return map;
@@ -2872,13 +2912,7 @@ export async function backupToCloud(
       }
     }
   });
-  if (isOnline && !isFirestoreNetworkDisabled && activeStoreDocIds.size > 0) {
-    await Promise.all(
-      Array.from(existingStoresMap.entries())
-        .filter(([remoteId]) => !activeStoreDocIds.has(remoteId))
-        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
-    );
-  }
+  // NEVER run blanket deleteDoc sweeps on stores during syncToCloud — partial/updated local caches must never delete Firestore collections.
 
   // 3. Fetch and backup Products strictly scoped to this business_id
   const productsRes = runSql(
@@ -2887,14 +2921,32 @@ export async function backupToCloud(
     true
   );
   const productRows = productsRes.success && Array.isArray(productsRes.data) ? productsRes.data : [];
-  const activeProductDocIds = new Set<string>();
   await executeBatchWrites(productRows, async (prod) => {
     const prodIdNum = parseInt(prod.id as any, 10) || 1;
     const prodDocId = sanitizeIdForFirestore(prodIdNum, 'prod');
-    activeProductDocIds.add(prodDocId);
     const prodPath = `businesses/${safeBizId}/products/${prodDocId}`;
     const prodStoreId = sanitizeIdForFirestore(prod.store_id || storeRows[0]?.id || primaryStoreId, 'store');
-    const prodOwnerUid = existingProductsMap.get(prodDocId)?.ownerUid || resolvedParentOwnerUid;
+    const existingRemoteProd = existingProductsMap.get(prodDocId);
+    const prodOwnerUid = existingRemoteProd?.ownerUid || resolvedParentOwnerUid;
+    const existingRemoteImg = existingRemoteProd?.imageUrl;
+    if (isValidProductImageUrl(existingRemoteImg) && !isValidProductImageUrl(prod.imageUrl)) {
+      recordKnownProductImage(cleanBizId, prodIdNum, existingRemoteImg);
+    }
+    const safeProdImage = resolveKnownProductImage(
+      cleanBizId,
+      prodIdNum,
+      isValidProductImageUrl(prod.imageUrl) ? prod.imageUrl : existingRemoteImg
+    ).slice(0, 290000);
+    const isService = parseInt(prod.is_service as any, 10) || 0;
+    const safeProdStock = isService === 1
+      ? (parseExplicitStockQuantity(prod.stock) ?? existingRemoteProd?.stock ?? 0)
+      : resolveProtectedStockQuantity({
+          businessId: cleanBizId,
+          tableName: 'products',
+          recordId: prodIdNum,
+          incomingStock: prod.stock,
+          existingStock: existingRemoteProd?.stock,
+        });
     try {
       isOnline = await writeDocOfflineAware(
         doc(db, 'businesses', safeBizId, 'products', prodDocId),
@@ -2909,9 +2961,9 @@ export async function backupToCloud(
           category: String(prod.category || 'General').slice(0, 100),
           price: Math.max(0, parseFloat(prod.price as any) || 0.0),
           cost: Math.max(0, parseFloat(prod.cost as any) || 0.0),
-          stock: parseInt(prod.stock as any, 10) || 0,
-          imageUrl: String(prod.imageUrl || '').slice(0, 290000),
-          is_service: parseInt(prod.is_service as any, 10) || 0,
+          stock: safeProdStock,
+          imageUrl: safeProdImage,
+          is_service: isService,
           batch_number: String(prod.batch_number || '').slice(0, 100),
           expiry_date: String(prod.expiry_date || '').slice(0, 100),
           item_cls_cd: String(prod.item_cls_cd || '').slice(0, 100),
@@ -2931,13 +2983,7 @@ export async function backupToCloud(
       }
     }
   });
-  if (isOnline && !isFirestoreNetworkDisabled && activeProductDocIds.size > 0) {
-    await Promise.all(
-      Array.from(existingProductsMap.entries())
-        .filter(([remoteId]) => !activeProductDocIds.has(remoteId))
-        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
-    );
-  }
+  // NEVER run blanket deleteDoc sweeps on products during syncToCloud — explicit user deletes sync via DELETE queue entries only.
 
   // 3B. Fetch and backup all Per-Branch Stocks (store_products) strictly scoped to this business_id
   const storeProductsRes = runSql(
@@ -2947,14 +2993,20 @@ export async function backupToCloud(
   );
   const storeProductRows =
     storeProductsRes.success && Array.isArray(storeProductsRes.data) ? storeProductsRes.data : [];
-  const activeSpDocIds = new Set<string>();
   await executeBatchWrites(storeProductRows, async (sp) => {
     const prodIdNum = parseInt(sp.product_id as any, 10) || 0;
     const spStoreId = sanitizeIdForFirestore(sp.store_id || storeRows[0]?.id || primaryStoreId, 'store');
     const spDocId = sanitizeIdForFirestore(sp.id || `sp_${prodIdNum}_${spStoreId}`, 'sp');
-    activeSpDocIds.add(spDocId);
     const spPath = `businesses/${safeBizId}/store_products/${spDocId}`;
-    const spOwnerUid = existingSpMap.get(spDocId)?.ownerUid || currentUid;
+    const existingRemoteSp = existingSpMap.get(spDocId);
+    const spOwnerUid = existingRemoteSp?.ownerUid || currentUid;
+    const safeSpStock = resolveProtectedStockQuantity({
+      businessId: cleanBizId,
+      tableName: 'store_products',
+      recordId: spDocId,
+      incomingStock: sp.stock,
+      existingStock: existingRemoteSp?.stock,
+    });
     try {
       isOnline = await writeDocOfflineAware(
         doc(db, 'businesses', safeBizId, 'store_products', spDocId),
@@ -2964,7 +3016,7 @@ export async function backupToCloud(
           business_id: safeBizId,
           store_id: spStoreId,
           ownerUid: spOwnerUid,
-          stock: parseInt(sp.stock as any, 10) || 0,
+          stock: safeSpStock,
           price: Math.max(0, parseFloat(sp.price as any) || 0.0),
           updatedAt: serverTimestamp(),
         },
@@ -2982,13 +3034,7 @@ export async function backupToCloud(
       }
     }
   });
-  if (isOnline && !isFirestoreNetworkDisabled && activeSpDocIds.size > 0) {
-    await Promise.all(
-      Array.from(existingSpMap.entries())
-        .filter(([remoteId]) => !activeSpDocIds.has(remoteId))
-        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
-    );
-  }
+  // NEVER run blanket deleteDoc sweeps on store_products during syncToCloud.
 
   // 4. Fetch and backup Clients strictly scoped to this business_id
   const customersRes = runSql(
@@ -2997,11 +3043,9 @@ export async function backupToCloud(
     true
   );
   const customerRows = customersRes.success && Array.isArray(customersRes.data) ? customersRes.data : [];
-  const activeCustomerDocIds = new Set<string>();
   await executeBatchWrites(customerRows, async (cust) => {
     const custIdNum = parseInt(cust.id as any, 10) || 1;
     const custDocId = sanitizeIdForFirestore(custIdNum, 'cust');
-    activeCustomerDocIds.add(custDocId);
     const custPath = `businesses/${safeBizId}/customers/${custDocId}`;
     const custStoreId = sanitizeIdForFirestore(cust.store_id || storeRows[0]?.id || primaryStoreId, 'store');
     const custOwnerUid = existingCustMap.get(custDocId)?.ownerUid || currentUid;
@@ -3035,13 +3079,7 @@ export async function backupToCloud(
       }
     }
   });
-  if (isOnline && !isFirestoreNetworkDisabled && activeCustomerDocIds.size > 0) {
-    await Promise.all(
-      Array.from(existingCustMap.entries())
-        .filter(([remoteId]) => !activeCustomerDocIds.has(remoteId))
-        .map(([, entry]) => deleteDoc(entry.ref).catch(() => {}))
-    );
-  }
+  // NEVER run blanket deleteDoc sweeps on customers during syncToCloud.
 
   // 5. Fetch and backup Orders strictly scoped to this business_id
   const ordersRes = runSql(
@@ -3161,15 +3199,47 @@ export async function backupToCloud(
     }));
     ledgerMapForStorage[tableName] = rawRows;
 
-    const boundedRecords = rawRows.slice(-500).map(sanitizeRecordMap);
     const ledgerDocId = sanitizeIdForFirestore(tableName, 'ledger');
     const ledgerPath = `businesses/${safeBizId}/ledgers/${ledgerDocId}`;
-    const ledgerOwnerUid = existingLedgersMap.get(ledgerDocId)?.ownerUid || resolvedParentOwnerUid;
+    const existingLedgerEntry = existingLedgersMap.get(ledgerDocId);
+    const ledgerOwnerUid = existingLedgerEntry?.ownerUid || resolvedParentOwnerUid;
 
-    // Skip network write for empty ledger tables that don't exist remotely yet
-    if (boundedRecords.length === 0 && (!existingLedgersMap.has(ledgerDocId) || !options?.allowCreateCompanyDoc)) {
+    // NEVER overwrite or reset an existing Firestore ledger document with an empty local array
+    if (rawRows.length === 0) {
       return;
     }
+
+    // Merge with existing remote records by id so partial/updated local caches NEVER delete remote ledger history
+    let mergedLedgerRows = rawRows;
+    if (existingLedgerEntry && Array.isArray(existingLedgerEntry.records) && existingLedgerEntry.records.length > 0) {
+      const byId = new Map<string, any>();
+      for (const rem of existingLedgerEntry.records) {
+        if (rem && rem.id !== undefined && rem.id !== null) {
+          byId.set(String(rem.id), rem);
+        }
+      }
+      for (const loc of rawRows) {
+        if (loc && loc.id !== undefined && loc.id !== null) {
+          const recKey = String(loc.id);
+          const prevRem = byId.get(recKey);
+          if (tableName === 'store_products' && prevRem) {
+            const safeStock = resolveProtectedStockQuantity({
+              businessId: cleanBizId,
+              tableName: 'store_products',
+              recordId: recKey,
+              incomingStock: loc.stock,
+              existingStock: prevRem.stock,
+            });
+            byId.set(recKey, { ...prevRem, ...loc, stock: safeStock });
+          } else {
+            byId.set(recKey, { ...(prevRem || {}), ...loc });
+          }
+        }
+      }
+      mergedLedgerRows = Array.from(byId.values());
+    }
+
+    const boundedRecords = mergedLedgerRows.slice(-500).map(sanitizeRecordMap);
 
     try {
       isOnline = await writeDocOfflineAware(
@@ -3365,7 +3435,6 @@ export async function restoreFromCloud(
 
   if (businessId && isBusinessPermanentlyDeleted(businessId)) {
     purgeBusinessFromLocalDatabase(businessId);
-    void purgeBusinessFromFirestoreAndStorage(businessId);
     return {
       success: false,
       details: 'Business was permanently deleted.',
@@ -3661,7 +3730,13 @@ export async function restoreFromCloud(
     restoredTables['products'] = [];
     pSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      restoredTables['products'].push({
+      const restoredImg = resolveKnownProductImage(targetBizId, Number(d.id), d.imageUrl);
+      const remoteProdUpdatedAt =
+        d.updatedAt?.toDate?.()?.toISOString?.() ||
+        (typeof d.updated_at === 'string' && d.updated_at) ||
+        '1970-01-01T00:00:00.000Z';
+      const parsedRemoteStock = parseExplicitStockQuantity(d.stock);
+      const prodObj: Record<string, any> = {
         id: Number(d.id),
         name: d.name || 'Item',
         description: d.description || '',
@@ -3669,8 +3744,7 @@ export async function restoreFromCloud(
         category: d.category || 'General',
         price: Number(d.price || 0),
         cost: Number(d.cost || 0),
-        stock: Number(d.stock || 0),
-        imageUrl: d.imageUrl || '',
+        imageUrl: restoredImg,
         business_id: targetBizId,
         is_service: Number(d.is_service || 0),
         batch_number: d.batch_number || '',
@@ -3678,7 +3752,14 @@ export async function restoreFromCloud(
         store_id: d.store_id || restoredPrimaryStoreId,
         item_cls_cd: d.item_cls_cd || '',
         tax_ty_cd: d.tax_ty_cd || 'A',
-      });
+        version: Number(d.version || 1),
+        updated_at: remoteProdUpdatedAt,
+      };
+      // Only attach stock if Firestore explicitly stores a valid finite number (never coerce missing/empty to 0)
+      if (parsedRemoteStock !== null) {
+        prodObj.stock = parsedRemoteStock;
+      }
+      restoredTables['products'].push(prodObj);
       totalProductsRestored++;
     });
   }
@@ -3691,14 +3772,24 @@ export async function restoreFromCloud(
       const prodIdNum = parseInt(d.product_id as any, 10) || 0;
       const spStoreId = String(d.store_id || restoredPrimaryStoreId);
       const spId = String(d.id || docSnap.id || `sp_${prodIdNum}_${spStoreId}`);
-      restoredTables['store_products'].push({
+      const remoteSpUpdatedAt =
+        d.updatedAt?.toDate?.()?.toISOString?.() ||
+        (typeof d.updated_at === 'string' && d.updated_at) ||
+        '1970-01-01T00:00:00.000Z';
+      const parsedRemoteSpStock = parseExplicitStockQuantity(d.stock);
+      const spObj: Record<string, any> = {
         id: spId,
         product_id: prodIdNum,
         store_id: spStoreId,
-        stock: parseInt(d.stock as any, 10) || 0,
         price: parseFloat(d.price as any) || 0.0,
         business_id: targetBizId,
-      });
+        version: Number(d.version || 1),
+        updated_at: remoteSpUpdatedAt,
+      };
+      if (parsedRemoteSpStock !== null) {
+        spObj.stock = parsedRemoteSpStock;
+      }
+      restoredTables['store_products'].push(spObj);
       totalStoreProductsRestored++;
     });
   }
@@ -4108,50 +4199,100 @@ async function uploadQueuedRecordToCloud(
         const prodRef = doc(db, 'businesses', safeBizId, 'products', prodDocId);
         if (entry.operation === 'DELETE') {
           if (isOwner) await deleteDoc(prodRef);
-        } else if (isOwner) {
-          await setDoc(prodRef, {
-            id: prodIdNum,
-            business_id: safeBizId,
-            store_id: safeStoreId,
-            ownerUid: effectiveOwnerUid,
-            name: String(p.name || 'Item').slice(0, 250),
-            description: String(p.description || '').slice(0, 4000),
-            sku: String(p.sku || `SKU-${prodIdNum}`).slice(0, 100),
-            category: String(p.category || 'General').slice(0, 100),
-            price: Math.max(0, parseFloat(p.price as any) || 0.0),
-            cost: Math.max(0, parseFloat(p.cost as any) || 0.0),
-            stock: parseInt(p.stock as any, 10) || 0,
-            imageUrl: String(p.imageUrl || '').slice(0, 290000),
-            is_service: parseInt(p.is_service as any, 10) || 0,
-            batch_number: String(p.batch_number || '').slice(0, 100),
-            expiry_date: String(p.expiry_date || '').slice(0, 100),
-            item_cls_cd: String(p.item_cls_cd || '').slice(0, 100),
-            tax_ty_cd: String(p.tax_ty_cd || 'A').slice(0, 20),
-          });
         } else {
-          await updateDoc(prodRef, { stock: parseInt(p.stock as any, 10) || 0 });
+          const parsedIncomingStock = parseExplicitStockQuantity(p.stock);
+          const needsRemoteStockCheck = parsedIncomingStock === null || parsedIncomingStock === 0 || isOwner;
+          const existingProdSnap = needsRemoteStockCheck
+            ? await getDoc(prodRef).catch(() => getDocFromCache(prodRef).catch(() => null))
+            : null;
+          const existingProdData = existingProdSnap && existingProdSnap.exists() ? existingProdSnap.data() : null;
+          const isService = parseInt(p.is_service as any, 10) || 0;
+          const safeQueuedStock = isService === 1
+            ? (parsedIncomingStock ?? parseExplicitStockQuantity(existingProdData?.stock) ?? 0)
+            : resolveProtectedStockQuantity({
+                businessId: entry.businessId,
+                tableName: 'products',
+                recordId: prodIdNum,
+                incomingStock: p.stock,
+                existingStock: existingProdData?.stock,
+                allowExplicitZero: Boolean(p._explicit_zero_stock),
+              });
+          if (isOwner) {
+            const safeQueuedImg = resolveKnownProductImage(
+              entry.businessId,
+              prodIdNum,
+              isValidProductImageUrl(p.imageUrl) ? p.imageUrl : existingProdData?.imageUrl
+            ).slice(0, 290000);
+            const resolvedProdOwnerUid = String(existingProdData?.ownerUid || effectiveOwnerUid);
+            await setDoc(prodRef, {
+              id: prodIdNum,
+              business_id: safeBizId,
+              store_id: safeStoreId,
+              ownerUid: resolvedProdOwnerUid,
+              name: String(p.name || existingProdData?.name || 'Item').slice(0, 250),
+              description: String(p.description ?? existingProdData?.description ?? '').slice(0, 4000),
+              sku: String(p.sku || existingProdData?.sku || `SKU-${prodIdNum}`).slice(0, 100),
+              category: String(p.category || existingProdData?.category || 'General').slice(0, 100),
+              price: Math.max(0, parseFloat(p.price as any) || 0.0),
+              cost: Math.max(0, parseFloat(p.cost as any) || 0.0),
+              stock: safeQueuedStock,
+              imageUrl: safeQueuedImg,
+              is_service: isService,
+              batch_number: String(p.batch_number ?? existingProdData?.batch_number ?? '').slice(0, 100),
+              expiry_date: String(p.expiry_date ?? existingProdData?.expiry_date ?? '').slice(0, 100),
+              item_cls_cd: String(p.item_cls_cd ?? existingProdData?.item_cls_cd ?? '').slice(0, 100),
+              tax_ty_cd: String(p.tax_ty_cd ?? existingProdData?.tax_ty_cd ?? 'A').slice(0, 20),
+            });
+          } else if (parsedIncomingStock !== null) {
+            await updateDoc(prodRef, { stock: safeQueuedStock });
+          }
         }
       } else if (entry.tableName === 'store_products') {
         const spDocId = sanitizeIdForFirestore(entry.recordId, 'sp');
         const spRef = doc(db, 'businesses', safeBizId, 'store_products', spDocId);
         const prodIdNum = parseInt(p.product_id as any, 10) || 0;
-        const spStock = parseInt(p.stock as any, 10) || 0;
+        const parsedIncomingSpStock = parseExplicitStockQuantity(p.stock);
         const spPrice = Math.max(0, parseFloat(p.price as any) || 0.0);
         if (entry.operation === 'DELETE') {
           if (isOwner) await deleteDoc(spRef);
-        } else if (isOwner) {
-          await setDoc(spRef, {
+        } else {
+          const needsRemoteSpCheck = parsedIncomingSpStock === null || parsedIncomingSpStock === 0 || isOwner;
+          const existingSpSnap = needsRemoteSpCheck
+            ? await getDoc(spRef).catch(() => getDocFromCache(spRef).catch(() => null))
+            : null;
+          const existingSpData = existingSpSnap && existingSpSnap.exists() ? existingSpSnap.data() : null;
+          const safeSpStock = resolveProtectedStockQuantity({
+            businessId: entry.businessId,
+            tableName: 'store_products',
+            recordId: spDocId,
+            incomingStock: p.stock,
+            existingStock: existingSpData?.stock,
+            allowExplicitZero: Boolean(p._explicit_zero_stock),
+          });
+          const resolvedSpOwnerUid = String(existingSpData?.ownerUid || currentUid);
+          const spCreatePayload = {
             id: spDocId,
             product_id: prodIdNum,
             business_id: safeBizId,
             store_id: sanitizeIdForFirestore(p.store_id || safeStoreId, 'store'),
-            ownerUid: currentUid,
-            stock: spStock,
+            ownerUid: resolvedSpOwnerUid,
+            stock: safeSpStock,
             price: spPrice,
             updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(spRef, { stock: spStock, updatedAt: serverTimestamp() });
+          };
+          if (isOwner) {
+            await setDoc(spRef, spCreatePayload);
+          } else if (parsedIncomingSpStock !== null) {
+            try {
+              await updateDoc(spRef, { stock: safeSpStock, updatedAt: serverTimestamp() });
+            } catch (spUpdateErr: any) {
+              if (spUpdateErr?.code === 'not-found') {
+                await setDoc(spRef, spCreatePayload);
+              } else {
+                throw spUpdateErr;
+              }
+            }
+          }
         }
       } else if (entry.tableName === 'orders' && entry.operation !== 'DELETE') {
         const safeOrderId = sanitizeIdForFirestore(entry.recordId, 'ord');
@@ -4224,23 +4365,32 @@ async function uploadQueuedRecordToCloud(
             ? String(existingSnap.data()?.ownerUid || effectiveOwnerUid)
             : effectiveOwnerUid;
 
+        const existingRemoteRecords =
+          existingSnap && existingSnap.exists() && Array.isArray(existingSnap.data()?.records)
+            ? existingSnap.data()!.records
+            : [];
+
+        // NEVER overwrite a non-empty Firestore ledger collection with an empty local snapshot
+        if (localRows.length === 0 && existingRemoteRecords.length > 0 && entry.operation !== 'DELETE') {
+          return { success: true };
+        }
+
         let mergedRows = localRows;
-        if (
-          existingSnap &&
-          existingSnap.exists() &&
-          Array.isArray(existingSnap.data()?.records) &&
-          (tableName === 'audit_logs' || tableName === 'transactions') &&
-          entry.operation !== 'DELETE'
-        ) {
+        if (existingRemoteRecords.length > 0) {
           const byId = new Map<string, any>();
-          for (const rem of existingSnap.data()!.records) {
-            if (rem && rem.id !== undefined) {
+          for (const rem of existingRemoteRecords) {
+            if (rem && rem.id !== undefined && rem.id !== null) {
               byId.set(String(rem.id), rem);
             }
           }
+          if (entry.operation === 'DELETE') {
+            byId.delete(String(entry.recordId));
+          }
           for (const loc of localRows) {
-            if (loc && loc.id !== undefined) {
-              byId.set(String(loc.id), loc);
+            if (loc && loc.id !== undefined && loc.id !== null) {
+              const recId = String(loc.id);
+              const prevRem = byId.get(recId);
+              byId.set(recId, { ...(prevRem || {}), ...loc });
             }
           }
           mergedRows = Array.from(byId.values());
@@ -4264,10 +4414,7 @@ async function uploadQueuedRecordToCloud(
         await setFirestoreOfflineMode();
         return { success: false, error: err?.message || 'Firestore network unreachable' };
       }
-      // If permission denied on non-owner subcollection write, fall through to Cloud SQL sync confirmation
-      if (err?.code !== 'permission-denied') {
-        return { success: false, error: err?.message || 'Firestore write failed' };
-      }
+      return { success: false, error: err?.message || 'Firestore write failed' };
     }
   }
 

@@ -31,8 +31,11 @@ import {
   UserCheck,
   Bluetooth,
   Smartphone,
-  ExternalLink
+  ExternalLink,
+  Camera,
+  Copy
 } from 'lucide-react';
+import BarcodeScannerModal from './BarcodeScannerModal';
 import {
   runSql,
   getCentralBranches,
@@ -62,6 +65,14 @@ import {
   formatHardwarePrinterValue,
   saveSelectedPrinterMetadata,
   getSelectedPrinterMetadata,
+  saveGadgetPrinterConfig,
+  loadGadgetPrinterConfig,
+  connectWebBluetoothGattPrinter,
+  isNativeAndroidPlatform,
+  isAndroidMobileBrowser,
+  isBluetoothBlockedByPermissionsPolicy,
+  getStandaloneAppUrl,
+  addManualBluetoothPrinterOnGadget,
   sendEscPosToHardwarePrinter,
   removeSavedWebBluetoothDevice,
   PairedBluetoothPrinter,
@@ -170,15 +181,33 @@ export default function SettingsPanel({
   const [billingEmail, setBillingEmail] = useState<string>(settings.billingEmail || '');
   const [termsAndConditions, setTermsAndConditions] = useState<string>(settings.termsAndConditions || '');
 
-  const [printerName, setPrinterName] = useState<string>(settings.printerName || '');
-  const [printerInterface, setPrinterInterface] = useState<string>(settings.printerInterface || 'Bluetooth Low Energy (BLE)');
-  const [printerStatus, setPrinterStatus] = useState<'Linked' | 'Not Linked'>(settings.printerStatus || 'Not Linked');
+  const initialGadgetPrinter = loadGadgetPrinterConfig();
+  const [printerName, setPrinterName] = useState<string>(initialGadgetPrinter?.printerName || settings.printerName || '');
+  const [printerInterface, setPrinterInterface] = useState<string>(
+    initialGadgetPrinter?.printerInterface || settings.printerInterface || 'Bluetooth Low Energy (BLE)'
+  );
+  const [printerStatus, setPrinterStatus] = useState<'Linked' | 'Not Linked'>(
+    initialGadgetPrinter ? initialGadgetPrinter.printerStatus : (settings.printerStatus || 'Not Linked')
+  );
+  const [autoPrintReceipt, setAutoPrintReceipt] = useState<boolean>(
+    initialGadgetPrinter ? initialGadgetPrinter.autoPrintReceipt : (settings.autoPrintReceipt !== false)
+  );
   const [pairedBtDevices, setPairedBtDevices] = useState<PairedBluetoothPrinter[]>([]);
   const [btDiscoveryLoading, setBtDiscoveryLoading] = useState<boolean>(false);
   const [btDiscoveryNotice, setBtDiscoveryNotice] = useState<string>('');
+  const [btBlockedByPolicy, setBtBlockedByPolicy] = useState<boolean>(() => isBluetoothBlockedByPermissionsPolicy());
   const [btPlatform, setBtPlatform] = useState<'android' | 'web'>('web');
   const [btAdapterEnabled, setBtAdapterEnabled] = useState<boolean>(true);
+  const [showManualBtForm, setShowManualBtForm] = useState<boolean>(false);
+  const [manualBtName, setManualBtName] = useState<string>('');
+  const [manualBtAddress, setManualBtAddress] = useState<string>('');
+  const [manualBtTransport, setManualBtTransport] = useState<'rawbt' | 'ble' | 'classic'>(() =>
+    isAndroidMobileBrowser() ? 'rawbt' : 'ble'
+  );
+  const [copiedStandaloneUrl, setCopiedStandaloneUrl] = useState<boolean>(false);
   const [selectedBtDeviceId, setSelectedBtDeviceId] = useState<string>(() => {
+    const gadgetCfg = loadGadgetPrinterConfig();
+    if (gadgetCfg?.deviceId) return gadgetCfg.deviceId;
     const meta = getSelectedPrinterMetadata(activeBusiness?.id || getActiveBusinessId());
     return meta?.id || '';
   });
@@ -279,8 +308,12 @@ export default function SettingsPanel({
       const result = await listPairedBluetoothDevicesOnGadget();
       setBtPlatform(result.platform);
       setBtAdapterEnabled(result.enabled);
+      setBtBlockedByPolicy(Boolean(result.bluetoothBlockedByPolicy));
       setPairedBtDevices(result.devices);
       setBtDiscoveryNotice(result.notice || '');
+      if (result.bluetoothBlockedByPolicy && result.devices.length === 0) {
+        setShowManualBtForm(true);
+      }
 
       const bizKey = activeBusiness?.id || getActiveBusinessId();
       const savedMeta = getSelectedPrinterMetadata(bizKey);
@@ -307,54 +340,147 @@ export default function SettingsPanel({
   }, [activeBusiness?.id]);
 
   useEffect(() => {
+    const gadgetCfg = loadGadgetPrinterConfig();
+    if (gadgetCfg) {
+      setPrinterName(gadgetCfg.printerName || '');
+      if (gadgetCfg.printerInterface) setPrinterInterface(gadgetCfg.printerInterface);
+      setPrinterStatus(gadgetCfg.printerStatus);
+      setAutoPrintReceipt(gadgetCfg.autoPrintReceipt !== false);
+      if (gadgetCfg.paperWidth) setPaperWidth(gadgetCfg.paperWidth);
+      if (gadgetCfg.deviceId) setSelectedBtDeviceId(gadgetCfg.deviceId);
+      return;
+    }
     if (settings.printerName !== undefined) setPrinterName(settings.printerName || '');
     if (settings.printerInterface !== undefined && settings.printerInterface) {
       setPrinterInterface(settings.printerInterface);
     }
     if (settings.printerStatus !== undefined) setPrinterStatus(settings.printerStatus);
-  }, [settings.printerName, settings.printerInterface, settings.printerStatus]);
+    if (settings.autoPrintReceipt !== undefined) setAutoPrintReceipt(settings.autoPrintReceipt);
+  }, [settings.printerName, settings.printerInterface, settings.printerStatus, settings.autoPrintReceipt]);
 
-  const handleSelectPairedBluetoothPrinter = (device: PairedBluetoothPrinter) => {
+  const persistGadgetPrinterSettings = (overrides?: {
+    printerName?: string;
+    printerInterface?: string;
+    printerStatus?: 'Linked' | 'Not Linked';
+    autoPrintReceipt?: boolean;
+    paperWidth?: '58mm' | '80mm';
+    device?: PairedBluetoothPrinter | null;
+  }) => {
+    const nextName = overrides?.printerName !== undefined ? overrides.printerName : printerName;
+    const nextInterface = overrides?.printerInterface !== undefined ? overrides.printerInterface : printerInterface;
+    const nextStatus = overrides?.printerStatus !== undefined ? overrides.printerStatus : printerStatus;
+    const nextAuto = overrides?.autoPrintReceipt !== undefined ? overrides.autoPrintReceipt : autoPrintReceipt;
+    const nextWidth = overrides?.paperWidth !== undefined ? overrides.paperWidth : paperWidth;
+    const matchedDev =
+      overrides?.device !== undefined
+        ? overrides.device
+        : pairedBtDevices.find(
+            (d) =>
+              d.id === selectedBtDeviceId ||
+              formatHardwarePrinterValue(d) === nextName ||
+              d.name === nextName
+          ) || null;
+
+    const bizKey = activeBusiness?.id || getActiveBusinessId();
+    if (matchedDev) {
+      saveSelectedPrinterMetadata(bizKey, matchedDev);
+    } else if (!nextName || nextStatus !== 'Linked') {
+      saveSelectedPrinterMetadata(bizKey, null);
+    }
+
+    const gadgetPayload = {
+      printerName: nextName,
+      printerInterface: nextInterface,
+      printerStatus: nextName ? nextStatus : ('Not Linked' as const),
+      autoPrintReceipt: nextAuto,
+      paperWidth: nextWidth,
+      deviceId: matchedDev?.id || (nextName ? selectedBtDeviceId || undefined : undefined),
+      deviceAddress: matchedDev?.address || undefined,
+      transport: matchedDev?.transport,
+    };
+    saveGadgetPrinterConfig(gadgetPayload);
+
+    const updatedSettings: StoreSettings = {
+      ...settings,
+      paperWidth: nextWidth,
+      printerName: gadgetPayload.printerName,
+      printerInterface: gadgetPayload.printerInterface,
+      printerStatus: gadgetPayload.printerStatus,
+      autoPrintReceipt: gadgetPayload.autoPrintReceipt,
+    };
+    setSettings(updatedSettings);
+    saveScopedBusinessSettings(bizKey, updatedSettings);
+    try {
+      window.dispatchEvent(new CustomEvent('pos_printer_updated', { detail: gadgetPayload }));
+    } catch {}
+  };
+
+  const handleSelectPairedBluetoothPrinter = async (device: PairedBluetoothPrinter) => {
     const label = formatHardwarePrinterValue(device);
     const nextInterface =
-      device.transport === 'classic'
-        ? 'Bluetooth Classic (SPP / RFCOMM)'
-        : 'Bluetooth Low Energy (BLE)';
+      device.transport === 'rawbt'
+        ? 'Android RawBT Bluetooth Bridge (ESC/POS)'
+        : device.transport === 'classic'
+          ? 'Bluetooth Classic (SPP / RFCOMM)'
+          : 'Bluetooth Low Energy (BLE)';
     setPrinterName(label);
     setPrinterInterface(nextInterface);
     setPrinterStatus('Linked');
     setSelectedBtDeviceId(device.id);
-    const bizKey = activeBusiness?.id || getActiveBusinessId();
-    saveSelectedPrinterMetadata(bizKey, device);
-    triggerNotify(`Bluetooth printer "${device.name}" selected (${device.address}). Click Save Changes to persist.`);
+    persistGadgetPrinterSettings({
+      printerName: label,
+      printerInterface: nextInterface,
+      printerStatus: 'Linked',
+      autoPrintReceipt,
+      paperWidth,
+      device,
+    });
+
+    // Pre-warm Web Bluetooth GATT connection so POS Print Receipt / auto-print fires immediately
+    if (!isNativeAndroidPlatform() && device.transport === 'ble' && !btBlockedByPolicy) {
+      try {
+        await connectWebBluetoothGattPrinter(device);
+        triggerNotify(`✓ Bluetooth printer "${device.name}" linked & ready for automatic printing on this gadget.`);
+        return;
+      } catch {
+        // Still saved as linked; user can tap Print Receipt or reconnect when printer is powered on
+      }
+    }
+    triggerNotify(`✓ Bluetooth printer "${device.name}" linked on this gadget (${device.address}).`);
   };
 
   const handleSelectHardwarePrinterDropdown = (value: string) => {
     setPrinterName(value);
-    const bizKey = activeBusiness?.id || getActiveBusinessId();
     const matchedBt = pairedBtDevices.find(
       (d) => formatHardwarePrinterValue(d) === value || d.name === value || d.id === value
     );
     if (matchedBt) {
-      const nextInterface =
-        matchedBt.transport === 'classic'
-          ? 'Bluetooth Classic (SPP / RFCOMM)'
-          : 'Bluetooth Low Energy (BLE)';
-      setPrinterInterface(nextInterface);
-      setPrinterStatus('Linked');
-      setSelectedBtDeviceId(matchedBt.id);
-      saveSelectedPrinterMetadata(bizKey, matchedBt);
+      void handleSelectPairedBluetoothPrinter(matchedBt);
     } else if (!value) {
       setPrinterStatus('Not Linked');
       setSelectedBtDeviceId('');
-      saveSelectedPrinterMetadata(bizKey, null);
+      persistGadgetPrinterSettings({
+        printerName: '',
+        printerInterface,
+        printerStatus: 'Not Linked',
+        device: null,
+      });
+      triggerNotify('Printer unlinked on this gadget.');
     } else {
       setSelectedBtDeviceId('');
-      saveSelectedPrinterMetadata(bizKey, null);
-      if (value === 'Generic Cloud-POS Printer Spooler' || value === 'System Print Dialog (OS)') {
-        setPrinterInterface('Simulated Direct In-App Spool');
-        setPrinterStatus('Linked');
-      }
+      const nextInterface =
+        value === 'Generic Cloud-POS Printer Spooler' || value === 'System Print Dialog (OS)'
+          ? 'Simulated Direct In-App Spool'
+          : printerInterface;
+      setPrinterInterface(nextInterface);
+      setPrinterStatus('Linked');
+      persistGadgetPrinterSettings({
+        printerName: value,
+        printerInterface: nextInterface,
+        printerStatus: 'Linked',
+        device: null,
+      });
+      triggerNotify(`✓ Printer "${value}" linked on this gadget.`);
     }
   };
 
@@ -365,16 +491,53 @@ export default function SettingsPanel({
       if (res.discovery) {
         setBtPlatform(res.discovery.platform);
         setBtAdapterEnabled(res.discovery.enabled);
+        setBtBlockedByPolicy(Boolean(res.discovery.bluetoothBlockedByPolicy || res.blockedByPolicy));
         setPairedBtDevices(res.discovery.devices);
         setBtDiscoveryNotice(res.discovery.notice || '');
+      } else if (res.blockedByPolicy) {
+        setBtBlockedByPolicy(true);
+      }
+      if (res.blockedByPolicy) {
+        setShowManualBtForm(true);
       }
       if (res.printer) {
-        handleSelectPairedBluetoothPrinter(res.printer);
+        await handleSelectPairedBluetoothPrinter(res.printer);
       } else if (res.error) {
         setBtDiscoveryNotice(res.error);
       }
     } finally {
       setBtDiscoveryLoading(false);
+    }
+  };
+
+  const handleAddManualBluetoothPrinter = async () => {
+    const cleanName = manualBtName.trim();
+    if (!cleanName) {
+      setBtDiscoveryNotice('Enter your Bluetooth printer name (for example: MPT-II, XP-58IIH, or BlueTooth Printer).');
+      return;
+    }
+    const { printer, discovery } = await addManualBluetoothPrinterOnGadget({
+      name: cleanName,
+      address: manualBtAddress.trim(),
+      transport: manualBtTransport,
+    });
+    setPairedBtDevices(discovery.devices);
+    setManualBtName('');
+    setManualBtAddress('');
+    setShowManualBtForm(false);
+    await handleSelectPairedBluetoothPrinter(printer);
+  };
+
+  const handleCopyStandaloneAppUrl = async () => {
+    const url = getStandaloneAppUrl();
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedStandaloneUrl(true);
+      triggerNotify('✓ Direct app link copied! Paste it into Chrome to scan & pair Bluetooth directly.');
+      setTimeout(() => setCopiedStandaloneUrl(false), 2500);
+    } catch {
+      setBtDiscoveryNotice(`Open this URL directly in Chrome to enable Bluetooth scanning: ${url}`);
     }
   };
 
@@ -405,6 +568,7 @@ export default function SettingsPanel({
   const [quickProdBatchNum, setQuickProdBatchNum] = useState('');
   const [quickProdExpiry, setQuickProdExpiry] = useState('');
   const [quickStockMsg, setQuickStockMsg] = useState<string | null>(null);
+  const [showQuickBarcodeScanner, setShowQuickBarcodeScanner] = useState(false);
 
   // Store creation & editing states inside SettingsPanel
   const [newBranchName, setNewBranchName] = useState('');
@@ -786,6 +950,7 @@ export default function SettingsPanel({
       printerName,
       printerInterface,
       printerStatus,
+      autoPrintReceipt,
       customPaymentMethods: getCustomPaymentMethods(true),
       zraConfig: currentZra,
     };
@@ -1020,7 +1185,8 @@ export default function SettingsPanel({
 
   const triggerTestPrintPlay = async () => {
     if (printerStatus !== 'Linked' || !printerName) {
-      alert("⚠️ No Hardware Printer Linked!\n\nPlease select a paired Bluetooth printer on your gadget (or set status to 'Linked / Active') before running a test print.");
+      setBtDiscoveryNotice("No hardware printer linked yet. Select or pair a Bluetooth printer above before running a test print.");
+      triggerNotify("⚠️ Link a Bluetooth or receipt printer first before running a test print.");
       return;
     }
 
@@ -1071,15 +1237,22 @@ export default function SettingsPanel({
       pairedBtDevices.find((dev) => dev.id === selectedBtDeviceId) ||
       pairedBtDevices.find((dev) => formatHardwarePrinterValue(dev) === printerName || dev.name === printerName);
 
-    if (matchedBt && printerInterface.toLowerCase().includes('bluetooth')) {
+    if ((matchedBt || printerInterface.toLowerCase().includes('rawbt')) && (printerInterface.toLowerCase().includes('bluetooth') || printerInterface.toLowerCase().includes('rawbt'))) {
       const dispatch = await sendEscPosToHardwarePrinter({
         printer: matchedBt,
-        addressOrId: matchedBt.address || matchedBt.id,
+        addressOrId: matchedBt?.address || matchedBt?.id,
+        printerInterface,
         bytes: fullBytes,
       });
       if (dispatch.dispatched) {
         hardwareDispatched = true;
-        hardwareNote = `Dispatched ${fullBytes.length} ESC/POS bytes directly to "${matchedBt.name}" (${dispatch.method === 'android_rfcomm' ? 'Android Bluetooth SPP' : 'Web Bluetooth GATT'}).`;
+        hardwareNote = `Dispatched ${fullBytes.length} ESC/POS bytes directly to "${matchedBt?.name || printerName}" (${
+          dispatch.method === 'android_rfcomm'
+            ? 'Android Bluetooth SPP'
+            : dispatch.method === 'android_rawbt'
+              ? 'Android RawBT Bridge'
+              : 'Web Bluetooth GATT'
+        }).`;
       } else if (dispatch.error) {
         hardwareNote = `Preview ready (${dispatch.error})`;
       }
@@ -1856,6 +2029,26 @@ export default function SettingsPanel({
               </span>
             </button>
           )}
+          {canAccessSettingTab('printer', currentUserRole, effectivePermissions) && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSubTab('printer');
+                refreshPairedBluetoothDevices();
+              }}
+              className={`px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider rounded-lg cursor-pointer transition-all flex items-center gap-1.5 ${
+                activeSubTab === 'printer'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <Bluetooth size={12} />
+              <span>Printer &amp; Bluetooth</span>
+              <span className={`w-2 h-2 rounded-full ${
+                printerStatus === 'Linked' && printerName ? 'bg-emerald-400' : 'bg-rose-400'
+              }`} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1866,6 +2059,411 @@ export default function SettingsPanel({
           <p className="text-xs text-slate-500 mt-1.5">
             Your current role ({normalizeRole(currentUserRole).toUpperCase()}) does not have permission to open any Settings modules. Ask your Administrator (Owner) to tick specific settings access for your staff account.
           </p>
+        </div>
+      ) : activeSubTab === 'printer' && canAccessSettingTab('printer', currentUserRole, effectivePermissions) ? (
+        <div className="max-w-2xl w-full bg-white rounded-xl border border-slate-200 p-5 flex flex-col gap-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-150 pb-3 select-none">
+            <div className="flex items-center gap-2">
+              <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600 border border-indigo-200">
+                <Printer size={16} />
+              </div>
+              <div>
+                <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider">
+                  Gadget Bluetooth &amp; Receipt Printer Setup
+                </h3>
+                <p className="text-[10px] text-slate-500 font-medium">
+                  Available to all cashiers &amp; staff — links a Bluetooth thermal printer directly on this phone, tablet, or POS gadget for automatic receipt printing.
+                </p>
+              </div>
+            </div>
+            <span className={`text-[9px] font-black uppercase px-2.5 py-1 rounded-full border flex items-center gap-1.5 ${
+              printerStatus === 'Linked' && printerName
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-rose-50 text-rose-700 border-rose-200'
+            }`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${printerStatus === 'Linked' && printerName ? 'bg-emerald-500' : 'bg-rose-500'}`}></span>
+              {printerStatus === 'Linked' && printerName ? 'Linked & Ready' : 'Not Linked'}
+            </span>
+          </div>
+
+          {/* Paired Bluetooth Devices List on this Gadget */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Bluetooth size={14} className="text-indigo-600" />
+                <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-800">
+                  Paired Bluetooth on This Gadget ({pairedBtDevices.length})
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={refreshPairedBluetoothDevices}
+                  disabled={btDiscoveryLoading}
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-bold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={btDiscoveryLoading ? 'animate-spin' : ''} />
+                  {btDiscoveryLoading ? 'Scanning...' : 'Refresh Paired'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowManualBtForm((prev) => !prev)}
+                  className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors shadow-xs"
+                >
+                  <Plus size={11} />
+                  Add Manually
+                </button>
+                {btBlockedByPolicy && btPlatform === 'web' ? (
+                  <a
+                    href={getStandaloneAppUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+                  >
+                    <ExternalLink size={11} />
+                    Open Full App to Scan BT
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={btPlatform === 'android' ? handleOpenAndroidBluetooth : handlePairOrPickGadgetBluetooth}
+                    disabled={btDiscoveryLoading}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 shadow-xs"
+                  >
+                    {btPlatform === 'android' ? <ExternalLink size={11} /> : <Smartphone size={11} />}
+                    {btPlatform === 'android' ? 'Open Gadget BT Settings' : 'Pair / Link Bluetooth Printer'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Embedded Preview / Permissions-Policy Resolution Box */}
+            {btBlockedByPolicy && btPlatform === 'web' && (
+              <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex flex-col gap-2 text-left">
+                <div className="flex items-start gap-2">
+                  <AlertCircle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                  <div className="text-[10.5px] text-amber-950 leading-relaxed font-medium">
+                    <strong className="font-black block text-amber-900">Embedded preview blocks browser Bluetooth scanning</strong>
+                    Open this app directly in Chrome (full screen) to auto-scan and pair Bluetooth printers, or add your gadget&apos;s paired Bluetooth printer manually below using <strong>Android RawBT Bridge</strong>.
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-0.5">
+                  <a
+                    href={getStandaloneAppUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider inline-flex items-center gap-1.5 shadow-xs"
+                  >
+                    <ExternalLink size={11} />
+                    Open Full App in Browser
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyStandaloneAppUrl}
+                    className="px-2.5 py-1.5 bg-white hover:bg-amber-100 border border-amber-300 text-amber-950 rounded-lg text-[10px] font-extrabold uppercase tracking-wider inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedStandaloneUrl ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
+                    {copiedStandaloneUrl ? 'Link Copied' : 'Copy App Link'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Inline Manual Bluetooth Printer Add Form (Works on EVERY Gadget & Preview Frame) */}
+            {showManualBtForm && (
+              <div className="bg-white border border-indigo-200 rounded-xl p-3 flex flex-col gap-2.5 shadow-3xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-indigo-800 flex items-center gap-1.5">
+                    <Plus size={12} />
+                    Add Paired Bluetooth Printer on This Gadget
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowManualBtForm(false)}
+                    className="text-[10px] font-bold text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[8.5px] font-extrabold text-slate-500 uppercase">Printer Name *</label>
+                    <input
+                      type="text"
+                      value={manualBtName}
+                      onChange={(e) => setManualBtName(e.target.value)}
+                      placeholder="e.g. MPT-II, XP-58IIH"
+                      className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 rounded-lg text-xs font-bold text-slate-900 focus:outline-hidden"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[8.5px] font-extrabold text-slate-500 uppercase">Bluetooth MAC / ID (Optional)</label>
+                    <input
+                      type="text"
+                      value={manualBtAddress}
+                      onChange={(e) => setManualBtAddress(e.target.value)}
+                      placeholder="e.g. 66:22:1A:BC:34:56"
+                      className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 rounded-lg text-xs font-mono text-slate-900 focus:outline-hidden"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label className="text-[8.5px] font-extrabold text-slate-500 uppercase">Bluetooth Mode</label>
+                    <select
+                      value={manualBtTransport}
+                      onChange={(e) => setManualBtTransport(e.target.value as 'rawbt' | 'ble' | 'classic')}
+                      className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 cursor-pointer"
+                    >
+                      <option value="rawbt">Android RawBT Bridge (Recommended on Mobile)</option>
+                      <option value="ble">Bluetooth Low Energy (BLE Direct)</option>
+                      <option value="classic">Bluetooth Classic (SPP / Android APK)</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[9.5px] text-slate-500 leading-snug">
+                    Pair the printer in your phone&apos;s Bluetooth settings first. On Android Chrome, Android RawBT Bridge prints ESC/POS receipts immediately.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAddManualBluetoothPrinter}
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider cursor-pointer shrink-0 shadow-xs"
+                  >
+                    Save &amp; Link
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pairedBtDevices.length > 0 ? (
+              <div className="flex flex-col gap-1.5 max-h-60 overflow-y-auto pr-0.5">
+                {pairedBtDevices.map((dev) => {
+                  const optVal = formatHardwarePrinterValue(dev);
+                  const isSelected =
+                    selectedBtDeviceId === dev.id ||
+                    printerName === optVal ||
+                    printerName === dev.name;
+                  return (
+                    <div
+                      key={dev.id}
+                      onClick={() => handleSelectPairedBluetoothPrinter(dev)}
+                      className={`flex items-center justify-between gap-2 p-2.5 rounded-lg border cursor-pointer transition-all ${
+                        isSelected
+                          ? 'bg-indigo-50 border-indigo-400 shadow-3xs'
+                          : 'bg-white hover:bg-slate-100 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                          dev.isLikelyPrinter
+                            ? 'bg-indigo-100 text-indigo-700'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}>
+                          {dev.isLikelyPrinter ? <Printer size={14} /> : <Bluetooth size={14} />}
+                        </div>
+                        <div className="flex flex-col min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-extrabold text-slate-900 truncate">
+                              {dev.name}
+                            </span>
+                            <span className="text-[8px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700">
+                              {dev.transport.toUpperCase()}
+                            </span>
+                            {dev.isLikelyPrinter && (
+                              <span className="text-[8px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                                Printer
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[9.5px] font-mono text-slate-500 truncate">
+                            {dev.deviceClassLabel || 'Bluetooth'} • ID: {dev.address}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {dev.source !== 'android_bonded' && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeSavedWebBluetoothDevice(dev.id);
+                              if (isSelected) handleSelectHardwarePrinterDropdown('');
+                              refreshPairedBluetoothDevices();
+                            }}
+                            title="Remove from saved list"
+                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                        <span className={`px-2.5 py-1 rounded-md text-[9.5px] font-black uppercase ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-white border border-slate-200 text-slate-700'
+                        }`}>
+                          {isSelected ? 'Linked' : 'Link'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : !btBlockedByPolicy ? (
+              <div className="text-[10.5px] text-slate-600 bg-white border border-dashed border-slate-300 rounded-lg p-3 leading-relaxed">
+                {btDiscoveryLoading
+                  ? 'Scanning paired Bluetooth devices on your gadget...'
+                  : btDiscoveryNotice ||
+                    (!btAdapterEnabled
+                      ? 'Bluetooth is currently turned off on this gadget.'
+                      : 'No paired Bluetooth devices detected yet. Pair your Bluetooth printer above or tap "Add Manually" to register it.')}
+              </div>
+            ) : null}
+
+            {btDiscoveryNotice && pairedBtDevices.length > 0 && !btBlockedByPolicy && (
+              <p className="text-[9.5px] text-slate-500 leading-snug">{btDiscoveryNotice}</p>
+            )}
+          </div>
+
+          {/* Printer Selection, Connection Mode & Paper Width */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
+            <div className="flex flex-col gap-1">
+              <label className="text-[9px] font-extrabold text-slate-500 uppercase font-sans flex items-center justify-between">
+                <span>Active Hardware Printer</span>
+                <span className="text-[8.5px] font-mono text-indigo-600">
+                  {pairedBtDevices.length} paired BT
+                </span>
+              </label>
+              <select
+                value={printerName}
+                onChange={(e) => handleSelectHardwarePrinterDropdown(e.target.value)}
+                className="bg-white border border-slate-200 text-xs px-2.5 py-2 rounded-lg text-slate-805 font-bold focus:outline-indigo-505 cursor-pointer"
+              >
+                <option value="">-- Select Paired Bluetooth or Hardware Printer --</option>
+                {pairedBtDevices.length > 0 && (
+                  <optgroup label={`Paired Bluetooth on Gadget (${pairedBtDevices.length})`}>
+                    {pairedBtDevices.map((dev) => {
+                      const optVal = formatHardwarePrinterValue(dev);
+                      return (
+                        <option key={dev.id} value={optVal}>
+                          {dev.name} [{dev.transport.toUpperCase()}] — {dev.address.slice(0, 18)}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                )}
+                {printerName &&
+                  !pairedBtDevices.some((d) => formatHardwarePrinterValue(d) === printerName || d.name === printerName) &&
+                  printerName !== 'Generic Cloud-POS Printer Spooler' &&
+                  printerName !== 'System Print Dialog (OS)' && (
+                    <optgroup label="Saved Hardware Printer">
+                      <option value={printerName}>{printerName}</option>
+                    </optgroup>
+                  )}
+                <optgroup label="Fallback / System Print Modes">
+                  <option value="System Print Dialog (OS)">System Print Dialog (OS / USB / Wi-Fi)</option>
+                  <option value="Generic Cloud-POS Printer Spooler">Generic Cloud-POS Printer Spooler</option>
+                </optgroup>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[9px] font-extrabold text-slate-500 uppercase font-sans">Printer Connection Interface</label>
+              <select
+                value={printerInterface}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPrinterInterface(val);
+                  persistGadgetPrinterSettings({ printerInterface: val });
+                }}
+                className="bg-white border border-slate-200 text-xs px-2.5 py-2 rounded-lg text-slate-805 font-semibold focus:outline-indigo-505 cursor-pointer"
+              >
+                <option value="Android RawBT Bluetooth Bridge (ESC/POS)">Android RawBT Bluetooth Bridge (ESC/POS)</option>
+                <option value="Bluetooth Low Energy (BLE)">Bluetooth Low Energy (BLE)</option>
+                <option value="Bluetooth Classic (SPP / RFCOMM)">Bluetooth Classic (SPP / RFCOMM)</option>
+                <option value="USB OTG Raw Terminal Direct">USB OTG Raw Terminal Direct</option>
+                <option value="TCP/IP Network Host (Port 9100)">TCP/IP Network Host (Port 9100)</option>
+                <option value="Simulated Direct In-App Spool">Simulated Direct In-App Spool</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[9px] font-extrabold text-slate-500 uppercase font-sans">Thermal Paper Roll Width</label>
+              <select
+                value={paperWidth}
+                onChange={(e) => {
+                  const nextW = e.target.value as '58mm' | '80mm';
+                  setPaperWidth(nextW);
+                  persistGadgetPrinterSettings({ paperWidth: nextW });
+                }}
+                className="bg-white border border-slate-200 text-xs px-2.5 py-2 rounded-lg text-slate-805 font-semibold focus:outline-indigo-505 cursor-pointer"
+              >
+                <option value="58mm">Standard Handheld (58mm)</option>
+                <option value="80mm">Countertop Thermal (80mm)</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[9px] font-extrabold text-slate-500 uppercase font-sans">Link Status</label>
+              <select
+                value={printerStatus}
+                onChange={(e) => {
+                  const nextSt = e.target.value as 'Linked' | 'Not Linked';
+                  setPrinterStatus(nextSt);
+                  persistGadgetPrinterSettings({ printerStatus: nextSt });
+                }}
+                className="bg-white border border-slate-200 text-xs px-2.5 py-2 rounded-lg text-slate-805 font-extrabold focus:outline-indigo-505 cursor-pointer"
+              >
+                <option value="Linked">Linked / Active</option>
+                <option value="Not Linked">Not Linked / Off-line</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Automatic Receipt Printing Toggle */}
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer select-none">
+            <div className="flex flex-col">
+              <span className="text-xs font-black text-emerald-950 uppercase tracking-wide">
+                Automatic Receipt Printing on Sale
+              </span>
+              <span className="text-[10px] text-emerald-800 font-medium">
+                Automatically prints to your linked Bluetooth printer right after completing a sale and when tapping PRINT RECEIPT.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoPrintReceipt}
+              onChange={(e) => {
+                const nextAuto = e.target.checked;
+                setAutoPrintReceipt(nextAuto);
+                persistGadgetPrinterSettings({ autoPrintReceipt: nextAuto });
+                triggerNotify(nextAuto ? '✓ Automatic receipt printing enabled.' : 'Automatic receipt printing paused (manual Print Receipt still active).');
+              }}
+              className="w-5 h-5 accent-emerald-600 cursor-pointer shrink-0"
+            />
+          </label>
+
+          {/* Actions: Test Print & Save */}
+          <div className="flex flex-wrap gap-2 pt-1">
+            <button
+              type="button"
+              onClick={triggerTestPrintPlay}
+              className="flex-1 py-2.5 px-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 hover:border-indigo-300 text-indigo-800 text-[10.5px] font-black rounded-xl uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs transition-all select-none"
+              id="btn-test-print"
+            >
+              <Printer size={14} className="text-indigo-600" />
+              Test Print Now
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                persistGadgetPrinterSettings();
+                triggerNotify('✓ Printer & Bluetooth link saved for this gadget!');
+              }}
+              className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white text-[10.5px] font-black rounded-xl uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-all select-none"
+            >
+              <Check size={14} />
+              Save Printer Settings
+            </button>
+          </div>
         </div>
       ) : activeSubTab === 'stores' && canAccessSettingTab('stores', currentUserRole, effectivePermissions) ? (
         <div className="flex flex-col lg:flex-row gap-5">
@@ -2190,13 +2788,24 @@ export default function SettingsPanel({
               </div>
               <div>
                 <label className="text-[10px] text-slate-500 font-bold uppercase block mb-1">Barcode / SKU (Auto if blank)</label>
-                <input
-                  type="text"
-                  value={quickProdBarcode}
-                  onChange={(e) => setQuickProdBarcode(e.target.value)}
-                  placeholder="Auto-generated if blank"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 focus:bg-white rounded-lg text-slate-900 font-mono text-xs focus:outline-hidden"
-                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={quickProdBarcode}
+                    onChange={(e) => setQuickProdBarcode(e.target.value)}
+                    placeholder="Scan barcode or auto-generate"
+                    className="flex-1 min-w-0 px-3 py-2 bg-slate-50 border border-slate-200 focus:bg-white rounded-lg text-slate-900 font-mono text-xs focus:outline-hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickBarcodeScanner(true)}
+                    className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-black uppercase flex items-center gap-1 cursor-pointer shadow-xs shrink-0"
+                    title="Use camera to capture product barcode"
+                  >
+                    <Camera size={14} />
+                    <span>Scan</span>
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="text-[10px] text-slate-500 font-bold uppercase block mb-1">Category</label>
@@ -2664,8 +3273,8 @@ export default function SettingsPanel({
               </div>
             </div>
 
-            {/* PAIRED BLUETOOTH & HARDWARE PRINTER CONFIG */}
-            <div className="bg-slate-50 hover:bg-slate-50/80 border border-slate-200 rounded-xl p-4 flex flex-col gap-3 transition-colors select-none">
+            {/* LINKED BLUETOOTH & RECEIPT PRINTER SUMMARY CARD */}
+            <div className="bg-slate-50 hover:bg-slate-50/80 border border-slate-200 rounded-xl p-4 flex flex-col gap-2.5 transition-colors select-none">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <span className="text-[10px] font-black uppercase tracking-wider text-slate-850 flex items-center gap-1.5 font-sans">
                   <Printer size={14} className="text-indigo-600" />
@@ -2680,201 +3289,29 @@ export default function SettingsPanel({
                   {printerStatus === 'Linked' && printerName ? 'Linked' : 'Not Linked'}
                 </span>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
-                <div className="flex flex-col gap-1">
-                  <label className="text-[8.5px] font-extrabold text-slate-400 uppercase font-sans flex items-center justify-between">
-                    <span>Select Hardware Printer</span>
-                    <span className="text-[8px] font-mono text-indigo-600">
-                      {pairedBtDevices.length} paired BT
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-slate-700 font-semibold min-w-0">
+                  {printerStatus === 'Linked' && printerName ? (
+                    <span>
+                      <strong className="text-slate-900">{printerName}</strong> ({printerInterface}) • Auto-Print:{' '}
+                      <strong className={autoPrintReceipt ? 'text-emerald-700' : 'text-slate-500'}>
+                        {autoPrintReceipt ? 'ON' : 'OFF'}
+                      </strong>
                     </span>
-                  </label>
-                  <select
-                    value={printerName}
-                    onChange={(e) => handleSelectHardwarePrinterDropdown(e.target.value)}
-                    className="bg-white border border-slate-200 text-xs px-2.5 py-1.5 rounded-lg text-slate-805 font-bold focus:outline-indigo-505 cursor-pointer"
-                  >
-                    <option value="">-- Select Paired Bluetooth or Hardware Printer --</option>
-                    {pairedBtDevices.length > 0 && (
-                      <optgroup label={`Paired Bluetooth on Gadget (${pairedBtDevices.length})`}>
-                        {pairedBtDevices.map((dev) => {
-                          const optVal = formatHardwarePrinterValue(dev);
-                          return (
-                            <option key={dev.id} value={optVal}>
-                              {dev.name} [{dev.transport.toUpperCase()}] — {dev.address.slice(0, 18)}
-                            </option>
-                          );
-                        })}
-                      </optgroup>
-                    )}
-                    {printerName &&
-                      !pairedBtDevices.some((d) => formatHardwarePrinterValue(d) === printerName || d.name === printerName) &&
-                      printerName !== 'Generic Cloud-POS Printer Spooler' &&
-                      printerName !== 'System Print Dialog (OS)' && (
-                        <optgroup label="Saved Hardware Printer">
-                          <option value={printerName}>{printerName}</option>
-                        </optgroup>
-                      )}
-                    <optgroup label="Fallback / System Print Modes">
-                      <option value="System Print Dialog (OS)">System Print Dialog (OS / USB / Wi-Fi)</option>
-                      <option value="Generic Cloud-POS Printer Spooler">Generic Cloud-POS Printer Spooler</option>
-                    </optgroup>
-                  </select>
+                  ) : (
+                    <span className="text-slate-500">No Bluetooth or receipt printer linked on this gadget yet.</span>
+                  )}
                 </div>
-
-                <div className="flex flex-col gap-1">
-                  <label className="text-[8.5px] font-extrabold text-slate-400 uppercase font-sans">Printer Connection Interface</label>
-                  <select
-                    value={printerInterface}
-                    onChange={(e) => setPrinterInterface(e.target.value)}
-                    className="bg-white border border-slate-200 text-xs px-2.5 py-1.5 rounded-lg text-slate-805 font-semibold focus:outline-indigo-505 cursor-pointer"
-                  >
-                    <option value="Bluetooth Low Energy (BLE)">Bluetooth Low Energy (BLE)</option>
-                    <option value="Bluetooth Classic (SPP / RFCOMM)">Bluetooth Classic (SPP / RFCOMM)</option>
-                    <option value="USB OTG Raw Terminal Direct">USB OTG Raw Terminal Direct</option>
-                    <option value="TCP/IP Network Host (Port 9100)">TCP/IP Network Host (Port 9100)</option>
-                    <option value="Simulated Direct In-App Spool">Simulated Direct In-App Spool</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Paired Bluetooth Devices List on this Gadget */}
-              <div className="bg-white border border-slate-200 rounded-lg p-3 flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Bluetooth size={13} className="text-indigo-600" />
-                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
-                      Paired Bluetooth on This Gadget ({pairedBtDevices.length})
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={refreshPairedBluetoothDevices}
-                      disabled={btDiscoveryLoading}
-                      className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md text-[9.5px] font-bold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                    >
-                      <RefreshCw size={11} className={btDiscoveryLoading ? 'animate-spin' : ''} />
-                      {btDiscoveryLoading ? 'Scanning...' : 'Refresh Paired'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={btPlatform === 'android' ? handleOpenAndroidBluetooth : handlePairOrPickGadgetBluetooth}
-                      disabled={btDiscoveryLoading}
-                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[9.5px] font-bold flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                    >
-                      {btPlatform === 'android' ? <ExternalLink size={11} /> : <Smartphone size={11} />}
-                      {btPlatform === 'android' ? 'Gadget BT Settings' : 'Show / Pair Gadget Bluetooth'}
-                    </button>
-                  </div>
-                </div>
-
-                {pairedBtDevices.length > 0 ? (
-                  <div className="flex flex-col gap-1.5 max-h-52 overflow-y-auto pr-0.5">
-                    {pairedBtDevices.map((dev) => {
-                      const optVal = formatHardwarePrinterValue(dev);
-                      const isSelected =
-                        selectedBtDeviceId === dev.id ||
-                        printerName === optVal ||
-                        printerName === dev.name;
-                      return (
-                        <div
-                          key={dev.id}
-                          onClick={() => handleSelectPairedBluetoothPrinter(dev)}
-                          className={`flex items-center justify-between gap-2 p-2 rounded-lg border cursor-pointer transition-all ${
-                            isSelected
-                              ? 'bg-indigo-50 border-indigo-400 shadow-3xs'
-                              : 'bg-slate-50/70 hover:bg-slate-100 border-slate-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <div className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 ${
-                              dev.isLikelyPrinter
-                                ? 'bg-indigo-100 text-indigo-700'
-                                : 'bg-slate-200 text-slate-600'
-                            }`}>
-                              {dev.isLikelyPrinter ? <Printer size={13} /> : <Bluetooth size={13} />}
-                            </div>
-                            <div className="flex flex-col min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-[11px] font-extrabold text-slate-900 truncate">
-                                  {dev.name}
-                                </span>
-                                <span className="text-[8px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700">
-                                  {dev.transport.toUpperCase()}
-                                </span>
-                                {dev.isLikelyPrinter && (
-                                  <span className="text-[8px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">
-                                    Printer
-                                  </span>
-                                )}
-                              </div>
-                              <span className="text-[9px] font-mono text-slate-500 truncate">
-                                {dev.deviceClassLabel || 'Bluetooth'} • ID: {dev.address}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {dev.source !== 'android_bonded' && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  removeSavedWebBluetoothDevice(dev.id);
-                                  if (isSelected) handleSelectHardwarePrinterDropdown('');
-                                  refreshPairedBluetoothDevices();
-                                }}
-                                title="Remove from saved list"
-                                className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                              >
-                                <Trash2 size={11} />
-                              </button>
-                            )}
-                            <span className={`px-2 py-0.5 rounded-md text-[9px] font-black uppercase ${
-                              isSelected
-                                ? 'bg-indigo-600 text-white'
-                                : 'bg-white border border-slate-200 text-slate-700'
-                            }`}>
-                              {isSelected ? 'Selected' : 'Select'}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="text-[10px] text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg p-2.5 leading-relaxed">
-                    {btDiscoveryLoading
-                      ? 'Scanning paired Bluetooth devices on your gadget...'
-                      : btDiscoveryNotice ||
-                        (!btAdapterEnabled
-                          ? 'Bluetooth is currently turned off on this gadget.'
-                          : 'No paired Bluetooth devices detected yet.')}
-                  </div>
-                )}
-
-                {btDiscoveryNotice && pairedBtDevices.length > 0 && (
-                  <p className="text-[9px] text-slate-500 leading-snug">{btDiscoveryNotice}</p>
-                )}
-              </div>
-
-              <div className="flex gap-2 items-center mt-1">
-                <select
-                  value={printerStatus}
-                  onChange={(e) => setPrinterStatus(e.target.value as any)}
-                  className="bg-white border border-slate-200 text-[10px] px-2 py-1.5 rounded-lg text-slate-600 font-extrabold focus:outline-indigo-505 cursor-pointer"
-                >
-                  <option value="Linked">Linked / Active</option>
-                  <option value="Not Linked">Not Linked / Off-line</option>
-                </select>
                 <button
                   type="button"
-                  onClick={triggerTestPrintPlay}
-                  className="flex-1 py-1.5 px-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 hover:border-indigo-300 text-indigo-750 text-[10px] font-black rounded-lg uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs transition-all select-none"
-                  id="btn-test-print"
+                  onClick={() => {
+                    setActiveSubTab('printer');
+                    refreshPairedBluetoothDevices();
+                  }}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase tracking-wider rounded-lg cursor-pointer flex items-center gap-1.5 shadow-xs shrink-0"
                 >
-                  <Printer size={13} className="text-indigo-600" />
-                  Do Test Print Spool
+                  <Bluetooth size={12} />
+                  Configure Bluetooth Printer
                 </button>
               </div>
             </div>
@@ -4511,6 +4948,17 @@ export default function SettingsPanel({
           </div>
         </div>
       )}
+
+      <BarcodeScannerModal
+        isOpen={showQuickBarcodeScanner}
+        onClose={() => setShowQuickBarcodeScanner(false)}
+        onDetected={(code) => {
+          setQuickProdBarcode(code);
+          setQuickStockMsg(`✓ Captured barcode: ${code}`);
+        }}
+        title="Capture Quick Stock Barcode"
+        subtitle="Point camera at item barcode to fill SKU automatically"
+      />
 
     </div>
   );

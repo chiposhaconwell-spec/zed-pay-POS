@@ -19,7 +19,13 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '50mb' }));
+
+// Explicitly advertise Web Bluetooth, Camera, USB, and Serial permissions when opened directly or in allowed frames
+app.use((_req, res, next) => {
+  res.setHeader('Permissions-Policy', 'bluetooth=(self), camera=(self), usb=(self), serial=(self)');
+  next();
+});
 
 // Health check endpoint for Cloud Run probes
 app.get('/liveness', (_req, res) => {

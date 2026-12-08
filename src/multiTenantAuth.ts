@@ -239,6 +239,21 @@ export function loadScopedBusinessSettings(
     billingPhone: String(parsedScoped.billingPhone ?? bizRow?.billing_phone ?? bizRow?.phone ?? baseDefaults.billingPhone ?? ''),
     billingEmail: String(parsedScoped.billingEmail ?? bizRow?.billing_email ?? bizRow?.email ?? baseDefaults.billingEmail ?? ''),
   };
+  try {
+    const gadgetPrinterRaw = typeof localStorage !== 'undefined' ? localStorage.getItem('pos_gadget_printer_config_v1') : null;
+    if (gadgetPrinterRaw) {
+      const gp = JSON.parse(gadgetPrinterRaw);
+      if (gp && typeof gp === 'object') {
+        merged.printerName = String(gp.printerName || '');
+        merged.printerInterface = String(gp.printerInterface || merged.printerInterface || 'Bluetooth Low Energy (BLE)');
+        merged.printerStatus = gp.printerStatus === 'Linked' && gp.printerName ? 'Linked' : 'Not Linked';
+        merged.autoPrintReceipt = gp.autoPrintReceipt !== false;
+        if (gp.paperWidth === '58mm' || gp.paperWidth === '80mm') {
+          merged.paperWidth = gp.paperWidth;
+        }
+      }
+    }
+  } catch {}
   return merged;
 }
 

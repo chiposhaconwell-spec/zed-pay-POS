@@ -9,7 +9,8 @@ export type SettingsPermissionKey =
   | 'stock'
   | 'workspaces'
   | 'payments'
-  | 'zra';
+  | 'zra'
+  | 'printer';
 
 export type ModulePermissionKey =
   | 'billing'
@@ -59,6 +60,7 @@ export const ALL_SETTINGS_KEYS: SettingsPermissionKey[] = [
   'workspaces',
   'payments',
   'zra',
+  'printer',
 ];
 
 export const ALL_MODULE_KEYS: ModulePermissionKey[] = [
@@ -87,6 +89,7 @@ export const SETTINGS_PERMISSION_OPTIONS: Array<{
   { key: 'workspaces', label: '5. Cloud Sync & Workspaces', description: 'Cloud SQL/Firebase sync & DB backup' },
   { key: 'payments', label: '6. Payment Methods', description: 'Manage custom payment channels' },
   { key: 'zra', label: '7. ZRA Smart Invoice', description: 'VSDC fiscal config & offline queue' },
+  { key: 'printer', label: '8. Printer & Bluetooth', description: 'Link Bluetooth or receipt printer on this gadget' },
 ];
 
 export const MODULE_PERMISSION_OPTIONS: Array<{
@@ -118,9 +121,9 @@ export function getDefaultSettingsForRole(role: string): SettingsPermissionKey[]
     return [...ALL_SETTINGS_KEYS];
   }
   if (norm === 'manager') {
-    return ['general', 'stores', 'stock', 'workspaces'];
+    return ['general', 'stores', 'stock', 'workspaces', 'printer'];
   }
-  return [];
+  return ['printer'];
 }
 
 export function getDefaultModulesForRole(role: string): ModulePermissionKey[] {
@@ -286,6 +289,7 @@ export function mapSubTabToPermissionKey(subTab?: string): SettingsPermissionKey
   if (subTab === 'workspaces' || subTab === 'database') return 'workspaces';
   if (subTab === 'payments') return 'payments';
   if (subTab === 'zra') return 'zra';
+  if (subTab === 'printer') return 'printer';
   return 'general';
 }
 
@@ -296,7 +300,12 @@ export function getPermittedSettingsTabs(
   const norm = normalizeRole(role);
   if (norm === 'owner') return [...ALL_SETTINGS_KEYS];
   if (permissions && Array.isArray(permissions.allowed_settings)) {
-    return ALL_SETTINGS_KEYS.filter((k) => permissions.allowed_settings.includes(k));
+    const allowed = ALL_SETTINGS_KEYS.filter((k) => permissions.allowed_settings.includes(k));
+    // Every staff member (including Cashiers) can always link a Bluetooth printer on the gadget they are using
+    if (!allowed.includes('printer')) {
+      allowed.push('printer');
+    }
+    return allowed;
   }
   return getDefaultSettingsForRole(norm);
 }

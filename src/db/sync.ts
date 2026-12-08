@@ -249,6 +249,44 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
     };
   }
   const { tables, primaryStoreId } = scopeTablesToBusiness(payload.tables || {}, bizId);
+
+  // Protect existing Cloud SQL product images if incoming push payload has blank or placeholder imageUrl
+  if (Array.isArray(tables.products) && tables.products.length > 0) {
+    for (const p of tables.products) {
+      if (p && p.imageUrl === '__IDB_IMAGE__') {
+        p.imageUrl = '';
+      }
+    }
+    const needsImageRescue = tables.products.some(
+      (p: any) => p && (!p.imageUrl || String(p.imageUrl).trim() === '')
+    );
+    if (needsImageRescue) {
+      try {
+        const existingDbProds = await db
+          .select({ id: products.id, imageUrl: products.imageUrl })
+          .from(products)
+          .where(eq(products.businessId, bizId));
+        const existingImgMap = new Map<number, string>();
+        for (const ep of existingDbProds) {
+          if (ep.imageUrl && ep.imageUrl.trim() && ep.imageUrl.trim() !== '__IDB_IMAGE__') {
+            existingImgMap.set(Number(ep.id), ep.imageUrl.trim());
+          }
+        }
+        if (existingImgMap.size > 0) {
+          tables.products = tables.products.map((p: any) => {
+            if (!p || typeof p !== 'object') return p;
+            const currentImg = String(p.imageUrl || '').trim();
+            if (!currentImg || currentImg === '__IDB_IMAGE__') {
+              const rescued = existingImgMap.get(Number(p.id));
+              if (rescued) return { ...p, imageUrl: rescued };
+            }
+            return p;
+          });
+        }
+      } catch {}
+    }
+  }
+
   const tablesJsonStr = JSON.stringify(tables);
   const settingsJsonStr = payload.settings ? JSON.stringify(payload.settings) : null;
 
@@ -347,6 +385,12 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
         skuVal = `${skuVal}-${p.id}`;
       }
       seenSkus.add(skuVal);
+      const rawImg = String(p.imageUrl || '').trim();
+      const rawStockStr = p.stock === undefined || p.stock === null ? '' : String(p.stock).trim();
+      const parsedStock =
+        rawStockStr !== '' && Number.isFinite(Number(rawStockStr)) && Number(rawStockStr) >= 0
+          ? Math.floor(Number(rawStockStr))
+          : null;
       return {
         id: Number(p.id),
         name: String(p.name || 'Product'),
@@ -354,8 +398,10 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
         category: String(p.category || 'General'),
         price: String(Number(p.price || 0).toFixed(2)),
         cost: String(Number(p.cost || 0).toFixed(2)),
-        stock: Number(p.stock || 0),
-        imageUrl: String(p.imageUrl || ''),
+        stock: parsedStock ?? 0,
+        _parsedStock: parsedStock,
+        _explicitZero: p._explicit_zero_stock === true,
+        imageUrl: rawImg === '__IDB_IMAGE__' ? '' : rawImg,
         businessId: String(p.business_id || bizId),
         isService: Number(p.is_service || 0),
         batchNumber: String(p.batch_number || ''),
@@ -546,6 +592,76 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
       createdAt: String(al.created_at || nowIso),
     }));
 
+    let safeRelationalProducts = cleanProducts.map(({ _parsedStock: _ps, _explicitZero: _ez, ...rest }) => rest);
+    if (cleanProducts.length > 0) {
+      const candidateProdIds = cleanProducts.map((p) => p.id);
+      const candidateSkus = Array.from(new Set(cleanProducts.map((p) => p.sku).filter(Boolean)));
+      const existingProdOwners = await db
+        .select({ id: products.id, businessId: products.businessId, sku: products.sku, stock: products.stock })
+        .from(products)
+        .where(
+          candidateSkus.length > 0
+            ? sql`(${inArray(products.id, candidateProdIds)} OR ${inArray(products.sku, candidateSkus)})`
+            : inArray(products.id, candidateProdIds)
+        )
+        .catch(() => []);
+      const foreignProdIds = new Set(
+        existingProdOwners
+          .filter((r) => r.businessId && String(r.businessId) !== bizId)
+          .map((r) => Number(r.id))
+      );
+      const foreignProdSkus = new Set(
+        existingProdOwners
+          .filter((r) => r.businessId && String(r.businessId) !== bizId && r.sku)
+          .map((r) => String(r.sku))
+      );
+      const existingOwnStockById = new Map<number, number>();
+      for (const r of existingProdOwners) {
+        if (!r.businessId || String(r.businessId) === bizId) {
+          existingOwnStockById.set(Number(r.id), Number(r.stock || 0));
+        }
+      }
+      safeRelationalProducts = cleanProducts
+        .filter((p) => !foreignProdIds.has(p.id))
+        .map((p) => {
+          const { _parsedStock, _explicitZero, ...rest } = p;
+          const existingStock = existingOwnStockById.get(p.id);
+          let protectedStock = rest.stock;
+          if (_parsedStock === null && existingStock !== undefined) {
+            protectedStock = existingStock;
+          } else if (
+            _parsedStock === 0 &&
+            existingStock !== undefined &&
+            existingStock > 0 &&
+            rest.isService !== 1 &&
+            !_explicitZero
+          ) {
+            protectedStock = existingStock;
+          }
+          return {
+            ...rest,
+            stock: protectedStock,
+            sku: foreignProdSkus.has(rest.sku) ? `${rest.sku}-${bizId.slice(-6)}-${rest.id}` : rest.sku,
+          };
+        });
+    }
+
+    let safeRelationalCustomers = cleanCustomers;
+    if (cleanCustomers.length > 0) {
+      const candidateCustIds = cleanCustomers.map((c) => c.id);
+      const existingCustOwners = await db
+        .select({ id: customers.id, businessId: customers.businessId })
+        .from(customers)
+        .where(inArray(customers.id, candidateCustIds))
+        .catch(() => []);
+      const foreignCustIds = new Set(
+        existingCustOwners
+          .filter((r) => r.businessId && String(r.businessId) !== bizId)
+          .map((r) => Number(r.id))
+      );
+      safeRelationalCustomers = cleanCustomers.filter((c) => !foreignCustIds.has(c.id));
+    }
+
     await Promise.all([
       cleanStores.length > 0
         ? db
@@ -567,10 +683,10 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
               },
             })
         : Promise.resolve(),
-      cleanProducts.length > 0
+      safeRelationalProducts.length > 0
         ? db
             .insert(products)
-            .values(cleanProducts)
+            .values(safeRelationalProducts)
             .onConflictDoUpdate({
               target: products.id,
               set: {
@@ -580,7 +696,7 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
                 price: sql`excluded."price"`,
                 cost: sql`excluded."cost"`,
                 stock: sql`excluded."stock"`,
-                imageUrl: sql`excluded."image_url"`,
+                imageUrl: sql`CASE WHEN excluded."image_url" IS NOT NULL AND excluded."image_url" != '' AND excluded."image_url" != '__IDB_IMAGE__' THEN excluded."image_url" ELSE ${products.imageUrl} END`,
                 businessId: sql`excluded."business_id"`,
                 isService: sql`excluded."is_service"`,
                 batchNumber: sql`excluded."batch_number"`,
@@ -588,10 +704,10 @@ export async function pushPosSyncToCloudSql(payload: SyncPushPayload) {
               },
             })
         : Promise.resolve(),
-      cleanCustomers.length > 0
+      safeRelationalCustomers.length > 0
         ? db
             .insert(customers)
-            .values(cleanCustomers)
+            .values(safeRelationalCustomers)
             .onConflictDoUpdate({
               target: customers.id,
               set: {
@@ -866,6 +982,32 @@ export async function pullPosSyncFromCloudSql(businessId?: string, email?: strin
   } catch {
     parsedTables = {};
   }
+
+  // Enrich pulled snapshot products with any non-empty imageUrl stored in the relational products table
+  if (Array.isArray(parsedTables.products) && parsedTables.products.length > 0) {
+    try {
+      const relationalProds = await db
+        .select({ id: products.id, imageUrl: products.imageUrl })
+        .from(products)
+        .where(eq(products.businessId, targetSnap.businessId));
+      const relImgMap = new Map<number, string>();
+      for (const rp of relationalProds) {
+        if (rp.imageUrl && rp.imageUrl.trim() && rp.imageUrl.trim() !== '__IDB_IMAGE__') {
+          relImgMap.set(Number(rp.id), rp.imageUrl.trim());
+        }
+      }
+      parsedTables.products = parsedTables.products.map((p: any) => {
+        if (!p || typeof p !== 'object') return p;
+        const rawImg = String(p.imageUrl || '').trim();
+        if (!rawImg || rawImg === '__IDB_IMAGE__') {
+          const rescued = relImgMap.get(Number(p.id));
+          return { ...p, imageUrl: rescued || '' };
+        }
+        return p;
+      });
+    } catch {}
+  }
+
   try {
     parsedSettings = targetSnap.settingsJson ? JSON.parse(targetSnap.settingsJson) : null;
   } catch {
@@ -1046,17 +1188,42 @@ export async function mirrorFinalizedTransactionToCloudSql(
       for (const p of payload.updatedProducts) {
         if (!p || p.id === undefined || p.id === null) continue;
         const pid = Number(p.id);
+        const rawSku = String(p.sku || `SKU-${pid}-${bizId.slice(-4)}`).trim();
+        const existingById = await db
+          .select({ id: products.id, businessId: products.businessId })
+          .from(products)
+          .where(eq(products.id, pid))
+          .limit(1)
+          .catch(() => []);
+        if (existingById.length > 0 && existingById[0].businessId && String(existingById[0].businessId) !== bizId) {
+          continue;
+        }
+        const existingBySku = await db
+          .select({ id: products.id, businessId: products.businessId })
+          .from(products)
+          .where(eq(products.sku, rawSku))
+          .limit(1)
+          .catch(() => []);
+        const safeSku =
+          existingBySku.length > 0 && String(existingBySku[0].businessId || '') !== bizId
+            ? `${rawSku}-${bizId.slice(-6)}-${pid}`
+            : rawSku;
+        const rawTxStock = p.stock === undefined || p.stock === null ? '' : String(p.stock).trim();
+        const parsedTxStock =
+          rawTxStock !== '' && Number.isFinite(Number(rawTxStock)) && Number(rawTxStock) >= 0
+            ? Math.floor(Number(rawTxStock))
+            : null;
         await db
           .insert(products)
           .values({
             id: pid,
             name: String(p.name || `Item #${pid}`),
-            sku: String(p.sku || `SKU-${pid}-${bizId.slice(-4)}`),
+            sku: safeSku,
             category: String(p.category || 'General'),
             price: Number(p.price || 0).toFixed(2),
             cost: Number(p.cost || 0).toFixed(2),
-            stock: Number(p.stock || 0),
-            imageUrl: String(p.imageUrl || ''),
+            stock: parsedTxStock ?? 0,
+            imageUrl: String(p.imageUrl || '') === '__IDB_IMAGE__' ? '' : String(p.imageUrl || ''),
             businessId: bizId,
             isService: Number(p.is_service || 0),
             batchNumber: String(p.batch_number || ''),
@@ -1065,7 +1232,7 @@ export async function mirrorFinalizedTransactionToCloudSql(
           .onConflictDoUpdate({
             target: products.id,
             set: {
-              stock: sql`excluded."stock"`,
+              ...(parsedTxStock !== null ? { stock: sql`excluded."stock"` } : {}),
               price: sql`excluded."price"`,
               cost: sql`excluded."cost"`,
             },

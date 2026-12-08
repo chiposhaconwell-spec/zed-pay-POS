@@ -423,13 +423,19 @@ function setupLifecycleListeners() {
 
 let pendingFlushData: Record<string, any[]> | null = null;
 let pendingFullTablesData: Record<string, any[]> | null = null;
+let pendingAllowEmptyOverwrite = false;
 let flushTimeout: any = null;
 
-export function registerPendingSync(tablesData: Record<string, any[]>) {
+export function registerPendingSync(
+  tablesData: Record<string, any[]>,
+  options?: { allowEmptyOverwrite?: boolean }
+) {
+  const allowEmpty = Boolean(options?.allowEmptyOverwrite);
   // Immediately persist full tables to durable IndexedDB (no 5MB quota truncation!)
-  void saveTableSnapshotsToIndexedDB(tablesData || {});
+  void saveTableSnapshotsToIndexedDB(tablesData || {}, { allowEmptyOverwrite: allowEmpty });
   pendingFullTablesData = tablesData || {};
   pendingFlushData = filterToSqliteScope(tablesData || {});
+  pendingAllowEmptyOverwrite = allowEmpty;
   if (flushTimeout) clearTimeout(flushTimeout);
   flushTimeout = setTimeout(() => {
     void executePersistentFlush();
@@ -451,10 +457,19 @@ async function executePersistentFlush() {
   if (!pendingFlushData && !pendingFullTablesData) return;
   const data = pendingFlushData || {};
   const fullData = pendingFullTablesData || data;
+  const allowEmpty = pendingAllowEmptyOverwrite;
   pendingFlushData = null;
   pendingFullTablesData = null;
+  pendingAllowEmptyOverwrite = false;
 
-  void saveTableSnapshotsToIndexedDB(fullData);
+  void saveTableSnapshotsToIndexedDB(fullData, { allowEmptyOverwrite: allowEmpty });
+
+  const hasAnyNonEmptyUserRows = Object.entries(fullData).some(
+    ([tbl, rows]) => tbl !== 'accounts' && Array.isArray(rows) && rows.length > 0
+  );
+  if (!hasAnyNonEmptyUserRows && !allowEmpty) {
+    return;
+  }
 
   // 1. Filesystem on-device cache file (Android Directory.Data) — store full workspace tables including audit_logs & staff
   try {

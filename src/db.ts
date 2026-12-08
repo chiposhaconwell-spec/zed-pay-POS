@@ -46,6 +46,13 @@ import {
   hasSaleAlreadyBeenProcessed,
   getConflictLogs,
   simulateBrowserColdRestart,
+  isValidProductImageUrl,
+  recordKnownProductImage,
+  resolveKnownProductImage,
+  parseExplicitStockQuantity,
+  resolveProtectedStockQuantity,
+  markExplicitZeroStockMutation,
+  hasExplicitZeroStockMutation,
   type QueuedSyncMutation,
   type SyncStatus,
 } from './services/offlineSyncEngine';
@@ -83,6 +90,13 @@ export {
   hasSaleAlreadyBeenProcessed,
   getConflictLogs,
   simulateBrowserColdRestart,
+  isValidProductImageUrl,
+  recordKnownProductImage,
+  resolveKnownProductImage,
+  parseExplicitStockQuantity,
+  resolveProtectedStockQuantity,
+  markExplicitZeroStockMutation,
+  hasExplicitZeroStockMutation,
   type QueuedSyncMutation,
   type SyncStatus,
 };
@@ -968,6 +982,39 @@ export function runSql(sql: string, description: string = 'General Database Quer
             const prev = beforeMap.get(rowKey);
             const prevAlt = !prev ? beforeMap.get(`::${String(r.id)}`) : undefined;
             const matchedPrev = prev || prevAlt;
+
+            if (tableName === 'products' || tableName === 'store_products') {
+              const prevStock = parseExplicitStockQuantity(matchedPrev?.row?.stock);
+              const nextStock = parseExplicitStockQuantity(r.stock);
+              const sqlExplicitlySetsStock = /\bSET\b[\s\S]*\bSTOCK\b\s*=/i.test(sql);
+              if (nextStock === null && prevStock !== null) {
+                // Never allow null/undefined/empty/NaN to wipe an existing stock quantity
+                r.stock = prevStock;
+              } else if (
+                nextStock === 0 &&
+                prevStock !== null &&
+                prevStock > 0 &&
+                r.is_service !== 1 &&
+                !sqlExplicitlySetsStock
+              ) {
+                // Non-stock SQL update must never silently zero out existing positive stock
+                r.stock = prevStock;
+              }
+            }
+
+            if (tableName === 'products') {
+              if (isValidProductImageUrl(r.imageUrl)) {
+                recordKnownProductImage(rowBiz, r.id, r.imageUrl);
+              } else {
+                const rescued = resolveKnownProductImage(rowBiz, r.id, matchedPrev?.row?.imageUrl);
+                if (rescued) {
+                  r.imageUrl = rescued;
+                } else if (r.imageUrl === '__IDB_IMAGE__') {
+                  r.imageUrl = '';
+                }
+              }
+            }
+
             const currentFp = rowContentFingerprint(r);
 
             if (!matchedPrev || matchedPrev.fp !== currentFp) {
@@ -975,6 +1022,10 @@ export function runSql(sql: string, description: string = 'General Database Quer
               r.version = nextVer;
               r.updated_at = nowIso;
               r.sync_status = 'PENDING_SYNC';
+              const isExplicitZero =
+                (tableName === 'products' || tableName === 'store_products') &&
+                parseExplicitStockQuantity(r.stock) === 0 &&
+                /\bSET\b[\s\S]*\bSTOCK\b\s*=/i.test(sql);
               enqueueRecordMutation({
                 businessId: rowBiz,
                 storeId: String(r.store_id || activeStore),
@@ -982,6 +1033,7 @@ export function runSql(sql: string, description: string = 'General Database Quer
                 recordId: r.id,
                 operation: 'UPSERT',
                 payload: r,
+                explicitZeroStock: isExplicitZero,
               });
             }
           }
@@ -1139,7 +1191,13 @@ export function extractAllTablesSnapshot(explicitBusinessId?: string): Record<st
           const rows = alasql(`SELECT * FROM ${tableName}`) as any[];
           if (Array.isArray(rows)) {
             if (!targetBizId) {
-              allTablesData[tableName] = rows;
+              allTablesData[tableName] =
+                tableName === 'products'
+                  ? rows.map((r: any) => ({
+                      ...r,
+                      imageUrl: resolveKnownProductImage(r?.business_id, r?.id, r?.imageUrl),
+                    }))
+                  : rows;
             } else if (tableName === 'users') {
               const memberships = Array.isArray((alasql.tables as any)?.business_memberships?.data)
                 ? ((alasql.tables as any).business_memberships.data as any[])
@@ -1168,6 +1226,9 @@ export function extractAllTablesSnapshot(explicitBusinessId?: string): Record<st
                 .filter((r: any) => String(r?.business_id || '').trim() === targetBizId)
                 .map((r: any) => ({
                   ...r,
+                  ...(tableName === 'products'
+                    ? { imageUrl: resolveKnownProductImage(targetBizId, r?.id, r?.imageUrl) }
+                    : {}),
                   business_id: targetBizId,
                   store_id: r.store_id || defaultStoreId,
                 }));
@@ -1182,8 +1243,12 @@ export function extractAllTablesSnapshot(explicitBusinessId?: string): Record<st
   return allTablesData;
 }
 
-export function persistTablesToStorage(_skipCloudSync: boolean = false) {
+export function persistTablesToStorage(
+  _skipCloudSync: boolean = false,
+  options?: { allowEmptyOverwrite?: boolean }
+) {
   try {
+    const allowEmptyOverwrite = Boolean(options?.allowEmptyOverwrite);
     const allTablesData: Record<string, any[]> = {};
     const sqliteCacheData: Record<string, any[]> = {};
     const sqliteScopeSet = new Set(SQLITE_SCOPED_TABLES);
@@ -1194,6 +1259,16 @@ export function persistTablesToStorage(_skipCloudSync: boolean = false) {
           try {
             const rows = alasql(`SELECT * FROM ${tableName}`) as any[];
             if (Array.isArray(rows)) {
+              if (tableName === 'products') {
+                for (const r of rows) {
+                  if (!r || typeof r !== 'object') continue;
+                  if (isValidProductImageUrl(r.imageUrl)) {
+                    recordKnownProductImage(r.business_id, r.id, r.imageUrl);
+                  } else {
+                    r.imageUrl = resolveKnownProductImage(r.business_id, r.id, r.imageUrl);
+                  }
+                }
+              }
               allTablesData[tableName] = rows;
               if (sqliteScopeSet.has(tableName)) {
                 sqliteCacheData[tableName] = rows;
@@ -1231,9 +1306,9 @@ export function persistTablesToStorage(_skipCloudSync: boolean = false) {
       }
     }
     // Immediately persist ALL tables (including full base64 product images) to durable IndexedDB
-    void saveTableSnapshotsToIndexedDB(allTablesData);
+    void saveTableSnapshotsToIndexedDB(allTablesData, { allowEmptyOverwrite });
     // Asynchronously flush on-device cache & receipt tables to native SQLite / cache file
-    registerPendingSync(allTablesData);
+    registerPendingSync(allTablesData, { allowEmptyOverwrite });
   } catch (e) {
     console.error('Failed to save state to storage:', e);
   }
@@ -1488,7 +1563,7 @@ export function rehydrateAlasqlFromRecords(
       let mergedRows = targetBizRows;
       if (options?.preserveOtherBusinesses && inferredBizId && table !== 'accounts') {
         const otherBizRows = currentRows.filter((r: any) => {
-          const rBiz = String(r?.business_id || r?.id || '').trim();
+          const rBiz = String(r?.business_id || (table === 'businesses' ? r?.id : '') || '').trim();
           return rBiz && rBiz !== inferredBizId && !deletedBizSet.has(rBiz);
         });
         mergedRows = [...otherBizRows, ...targetBizRows];
@@ -1500,21 +1575,67 @@ export function rehydrateAlasqlFromRecords(
         cleanRows = mergedRows.filter((r: any) => {
           if (!r || typeof r !== 'object') return false;
           if (r.id === undefined || r.id === null || r.id === '') return true;
-          const k = String(r.id).trim();
+          const rowBiz = String(
+            r.business_id || (table === 'businesses' ? r.id : '') || inferredBizId || 'GLOBAL'
+          ).trim();
+          const k =
+            table === 'accounts' || table === 'businesses'
+              ? String(r.id).trim()
+              : `${rowBiz}::${String(r.id).trim()}`;
           if (seen.has(k)) return false;
           seen.add(k);
           return true;
         });
       }
+      const prevStockByKey = new Map<string, number>();
+      if (table === 'products' || table === 'store_products') {
+        for (const cr of currentRows) {
+          if (!cr || cr.id === undefined || cr.id === null) continue;
+          const pStock = parseExplicitStockQuantity(cr.stock);
+          if (pStock !== null) {
+            const crBiz = String(cr.business_id || inferredBizId || 'GLOBAL').trim();
+            prevStockByKey.set(`${crBiz}::${String(cr.id).trim()}`, pStock);
+          }
+        }
+      }
+
       alasql(`DELETE FROM ${table}`);
       for (const row of cleanRows) {
         if (!row || typeof row !== 'object') continue;
+        if (table === 'products' || table === 'store_products') {
+          const rBiz = String(row.business_id || inferredBizId || 'GLOBAL').trim();
+          const prevStock = prevStockByKey.get(`${rBiz}::${String(row.id ?? '').trim()}`);
+          const parsedRowStock = parseExplicitStockQuantity(row.stock);
+          if (parsedRowStock === null) {
+            row.stock = prevStock !== undefined ? prevStock : 0;
+          } else if (
+            parsedRowStock === 0 &&
+            prevStock !== undefined &&
+            prevStock > 0 &&
+            row.is_service !== 1 &&
+            row._explicit_zero_stock !== true &&
+            !hasExplicitZeroStockMutation(rBiz, table, row.id)
+          ) {
+            row.stock = prevStock;
+          }
+        }
+        if (table === 'products') {
+          if (isValidProductImageUrl(row.imageUrl)) {
+            recordKnownProductImage(row.business_id || inferredBizId, row.id, row.imageUrl);
+          } else {
+            row.imageUrl = resolveKnownProductImage(row.business_id || inferredBizId, row.id, row.imageUrl);
+          }
+        }
         const keys = Object.keys(row).filter(k => !validColSet || validColSet.has(k));
         if (keys.length === 0) continue;
         const placeholders = keys.map(() => '?').join(', ');
         const quotedKeys = keys.map(k => '`' + k + '`').join(', ');
         const values = keys.map(k => row[k]);
-        alasql(`INSERT INTO ${table} (${quotedKeys}) VALUES (${placeholders})`, values);
+        try {
+          alasql(`INSERT INTO ${table} (${quotedKeys}) VALUES (${placeholders})`, values);
+        } catch (rowErr) {
+          console.warn(`Skipped conflicting row while rehydrating ${table}:`, rowErr);
+        }
       }
     } catch (err) {
       console.warn(`Failed rehydrating table ${table}:`, err);
@@ -1525,6 +1646,15 @@ export function rehydrateAlasqlFromRecords(
 
 function isLegacyPreseededSnapshot(recovered: Record<string, any[]>): boolean {
   const biz = recovered['businesses'] || [];
+  // NEVER treat a snapshot containing any real user business as legacy preseeded demo data
+  const hasRealUserBusiness = biz.some(
+    (b: any) =>
+      b &&
+      String(b.id || '').trim() !== '' &&
+      String(b.id || '').trim() !== 'default_biz' &&
+      b.email !== 'owner@pos.zm'
+  );
+  if (hasRealUserBusiness) return false;
   const prods = recovered['products'] || [];
   const stores = recovered['stores'] || [];
   const staff = recovered['staff'] || [];
@@ -1861,6 +1991,8 @@ export function ensureWorkspaceTables() {
   }
 }
 
+let persistentHydrationPromise: Promise<void> = Promise.resolve();
+
 export function initializeDatabase(template: SeedTemplate = 'blank', forceReset: boolean = false) {
   if (!forceReset && isDbSchemaCreated && alasql.tables && alasql.tables.businesses && alasql.tables.accounts) {
     // Ensure moderation/plan columns exist on already-initialized businesses table
@@ -1899,6 +2031,7 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
   }
   if (isDbInitializing) return;
   isDbInitializing = true;
+  let hasRecoveredData = false;
   try {
     // Clear any existing tables
     runSql('DROP TABLE IF EXISTS ledger_entries', 'Clean database: Drops old ledger entries');
@@ -2064,7 +2197,7 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
         id INT PRIMARY KEY,
         name STRING,
         description STRING,
-        sku STRING UNIQUE,
+        sku STRING,
         category STRING,
         price NUMERIC,
         cost NUMERIC,
@@ -2779,7 +2912,6 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
   `, 'Durable Schema: Complete VIEW_ACCOUNT_BALANCES view aggregation');
 
   // Check if we can recover data from IndexedDB + localStorage synchronously, unless a forceReset is requested
-  let hasRecoveredData = false;
   if (!forceReset) {
     try {
       const recovered: Record<string, any[]> = {};
@@ -2806,9 +2938,14 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
             if (ir && ir.id !== undefined) idbById.set(String(ir.id), ir);
           }
           const enrichedLs = lsRows.map((lr: any) => {
-            if (lr?.imageUrl === '__IDB_IMAGE__' && lr.id !== undefined) {
+            if (table === 'products' && lr && lr.id !== undefined) {
               const match = idbById.get(String(lr.id));
-              if (match?.imageUrl) return { ...lr, imageUrl: match.imageUrl };
+              const resolvedImg = resolveKnownProductImage(
+                lr.business_id || match?.business_id,
+                lr.id,
+                isValidProductImageUrl(lr.imageUrl) ? lr.imageUrl : match?.imageUrl
+              );
+              return { ...lr, imageUrl: resolvedImg };
             }
             return lr;
           });
@@ -2821,7 +2958,14 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
         } else if (idbRows.length > 0) {
           recovered[table] = idbRows;
         } else if (lsRows.length > 0) {
-          recovered[table] = lsRows;
+          recovered[table] =
+            table === 'products'
+              ? lsRows.map((lr: any) =>
+                  lr && typeof lr === 'object'
+                    ? { ...lr, imageUrl: resolveKnownProductImage(lr.business_id, lr.id, lr.imageUrl) }
+                    : lr
+                )
+              : lsRows;
         }
       }
 
@@ -2867,12 +3011,19 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
   }
 
   // Always hydrate and merge durable IndexedDB & SQLite records asynchronously (never skip when hasRecoveredData is true!)
-  initSqliteStorage().then(async (ready) => {
+  persistentHydrationPromise = initSqliteStorage().then(async (ready) => {
     if (ready && !forceReset) {
       try {
         const rawPersistentData = await loadTablesFromPersistentStorage();
         const persistentData = rawPersistentData ? scrubLegacyPreseededRows(rawPersistentData) : null;
         if (persistentData && !isLegacyPreseededSnapshot(rawPersistentData || {}) && hasAnyUserCreatedData(persistentData)) {
+          if (Array.isArray(persistentData.products)) {
+            for (const p of persistentData.products) {
+              if (p && isValidProductImageUrl(p.imageUrl)) {
+                recordKnownProductImage(p.business_id, p.id, p.imageUrl);
+              }
+            }
+          }
           await runWithHydrationGuard(() => {
             rehydrateAlasqlFromRecords(persistentData, {
               protectLocalPending: true,
@@ -2910,8 +3061,14 @@ export function initializeDatabase(template: SeedTemplate = 'blank', forceReset:
     dedupeAndCleanBusinessesTable();
     syncUsersAndMembershipsFromLegacyTables();
     syncAllAccountingSystems('Database Initialization');
-    persistTablesToStorage(true);
+    if (hasRecoveredData || forceReset) {
+      persistTablesToStorage(true, { allowEmptyOverwrite: forceReset });
+    }
   }
+}
+
+export function whenPersistentStorageHydrated(): Promise<void> {
+  return persistentHydrationPromise;
 }
 
 export function resetAlasqlInMemoryForColdRestart(): void {
@@ -6285,7 +6442,7 @@ export async function clearAllDatabaseToBlank() {
     }
     localStorage.removeItem('active_business_profile');
   }
-  persistTablesToStorage(true);
+  persistTablesToStorage(true, { allowEmptyOverwrite: true });
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('local_db_restored'));
     window.dispatchEvent(new Event('pos_data_updated'));

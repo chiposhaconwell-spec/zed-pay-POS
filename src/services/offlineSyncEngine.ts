@@ -136,6 +136,7 @@ interface DurableHardwareDisk {
   backups: Map<string, LocalDatabaseBackup>;
   conflicts: Map<string, ConflictAuditEntry>;
   meta: Map<string, any>;
+  knownProductImages: Map<string, string>;
 }
 
 // Persistent hardware store that survives simulated page refreshes / cold restarts in tests and mirrors real IndexedDB in browsers
@@ -147,6 +148,7 @@ const persistentHardwareDisk: DurableHardwareDisk = {
   backups: new Map(),
   conflicts: new Map(),
   meta: new Map(),
+  knownProductImages: new Map(),
 };
 
 // Active runtime memory state (hydrated from IndexedDB / persistentHardwareDisk)
@@ -157,13 +159,199 @@ let runtimeReceipts = new Map<string, any>();
 let runtimeBackups = new Map<string, LocalDatabaseBackup>();
 let runtimeConflicts = new Map<string, ConflictAuditEntry>();
 let runtimeMeta = new Map<string, any>();
+let runtimeKnownProductImages = new Map<string, string>();
 
 let idbInstancePromise: Promise<IDBDatabase | null> | null = null;
+let initEnginePromise: Promise<void> | null = null;
 let isEngineInitialized = false;
 let isCurrentlySyncing = false;
 let simulatedOfflineMode = false;
 let simulatedFirestoreFailureMode = false;
 const processedSaleOrderIds = new Set<string>();
+const KNOWN_PRODUCT_IMAGES_META_KEY = 'known_product_images_v1';
+let persistKnownImagesTimer: any = null;
+const runtimeExplicitZeroStockKeys = new Set<string>();
+
+/**
+ * Strictly parse a stock quantity. Returns a non-negative integer ONLY when an explicit
+ * finite numeric value was supplied (including explicit 0 / "0"); returns null for
+ * undefined, null, empty strings, whitespace, or NaN so callers NEVER silently coerce
+ * empty/missing fields into 0.
+ */
+export function parseExplicitStockQuantity(val: unknown): number | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed === '') return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    return Math.floor(parsed);
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val < 0) return null;
+    return Math.floor(val);
+  }
+  return null;
+}
+
+export function markExplicitZeroStockMutation(
+  businessId: string | undefined | null,
+  tableName: string,
+  recordId: string | number | undefined | null
+): void {
+  if (recordId === undefined || recordId === null) return;
+  const key = buildEntityKey(String(businessId || 'GLOBAL').trim() || 'GLOBAL', tableName, recordId);
+  runtimeExplicitZeroStockKeys.add(key);
+}
+
+export function clearExplicitZeroStockMutation(
+  businessId: string | undefined | null,
+  tableName: string,
+  recordId: string | number | undefined | null
+): void {
+  if (recordId === undefined || recordId === null) return;
+  const key = buildEntityKey(String(businessId || 'GLOBAL').trim() || 'GLOBAL', tableName, recordId);
+  runtimeExplicitZeroStockKeys.delete(key);
+}
+
+export function hasExplicitZeroStockMutation(
+  businessId: string | undefined | null,
+  tableName: string,
+  recordId: string | number | undefined | null
+): boolean {
+  if (recordId === undefined || recordId === null) return false;
+  const cleanBiz = String(businessId || 'GLOBAL').trim() || 'GLOBAL';
+  const key = buildEntityKey(cleanBiz, tableName, recordId);
+  if (runtimeExplicitZeroStockKeys.has(key)) return true;
+  const ent = runtimeEntityRecords.get(key) || persistentHardwareDisk.entityRecords.get(key);
+  if (ent && ent.payload?._explicit_zero_stock === true && parseExplicitStockQuantity(ent.payload?.stock) === 0) {
+    return true;
+  }
+  const q = runtimeSyncQueue.get(key) || persistentHardwareDisk.syncQueue.get(key);
+  if (q && q.payload?._explicit_zero_stock === true && parseExplicitStockQuantity(q.payload?.stock) === 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Never silently replace an existing positive stock quantity with zero or an empty/missing value.
+ * Only permits transitioning existingStock (> 0) -> 0 when an explicit zero-stock mutation was recorded.
+ */
+export function resolveProtectedStockQuantity(params: {
+  businessId?: string | null;
+  tableName: 'products' | 'store_products';
+  recordId: string | number;
+  incomingStock: unknown;
+  existingStock?: unknown;
+  allowExplicitZero?: boolean;
+}): number {
+  const incoming = parseExplicitStockQuantity(params.incomingStock);
+  const existing = parseExplicitStockQuantity(params.existingStock);
+
+  if (incoming === null) {
+    return existing !== null ? existing : 0;
+  }
+
+  if (incoming === 0 && existing !== null && existing > 0) {
+    const explicitlyAuthorized =
+      Boolean(params.allowExplicitZero) ||
+      hasExplicitZeroStockMutation(params.businessId, params.tableName, params.recordId);
+    if (!explicitlyAuthorized) {
+      return existing;
+    }
+  }
+
+  return incoming;
+}
+
+export function isValidProductImageUrl(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  return trimmed.length > 0 && trimmed !== '__IDB_IMAGE__';
+}
+
+function schedulePersistKnownImagesToIdb(): void {
+  const snapshotObj = Object.fromEntries(runtimeKnownProductImages.entries());
+  runtimeMeta.set(KNOWN_PRODUCT_IMAGES_META_KEY, snapshotObj);
+  persistentHardwareDisk.meta.set(KNOWN_PRODUCT_IMAGES_META_KEY, deepClone(snapshotObj));
+  if (persistKnownImagesTimer) clearTimeout(persistKnownImagesTimer);
+  persistKnownImagesTimer = setTimeout(() => {
+    void idbPut(STORE_META, { key: KNOWN_PRODUCT_IMAGES_META_KEY, value: snapshotObj });
+  }, 50);
+}
+
+export function recordKnownProductImage(
+  businessId: string | undefined | null,
+  productId: string | number | undefined | null,
+  imageUrl: unknown
+): void {
+  if (productId === undefined || productId === null || !isValidProductImageUrl(imageUrl)) return;
+  const cleanId = String(productId).trim();
+  if (!cleanId) return;
+  const cleanBiz = String(businessId || 'GLOBAL').trim() || 'GLOBAL';
+  const cleanImg = imageUrl.trim();
+  const bizKey = `${cleanBiz}::${cleanId}`;
+  const globalKey = `GLOBAL::${cleanId}`;
+  const prev = runtimeKnownProductImages.get(bizKey);
+  runtimeKnownProductImages.set(bizKey, cleanImg);
+  runtimeKnownProductImages.set(globalKey, cleanImg);
+  persistentHardwareDisk.knownProductImages.set(bizKey, cleanImg);
+  persistentHardwareDisk.knownProductImages.set(globalKey, cleanImg);
+  if (prev !== cleanImg) {
+    schedulePersistKnownImagesToIdb();
+  }
+}
+
+export function resolveKnownProductImage(
+  businessId: string | undefined | null,
+  productId: string | number | undefined | null,
+  candidateUrl?: unknown
+): string {
+  if (isValidProductImageUrl(candidateUrl)) {
+    recordKnownProductImage(businessId, productId, candidateUrl);
+    return candidateUrl.trim();
+  }
+  if (productId === undefined || productId === null) return '';
+  const cleanId = String(productId).trim();
+  if (!cleanId) return '';
+  const cleanBiz = String(businessId || 'GLOBAL').trim() || 'GLOBAL';
+  const bizKey = `${cleanBiz}::${cleanId}`;
+  const globalKey = `GLOBAL::${cleanId}`;
+
+  const fromRuntime =
+    runtimeKnownProductImages.get(bizKey) ||
+    persistentHardwareDisk.knownProductImages.get(bizKey) ||
+    runtimeKnownProductImages.get(globalKey) ||
+    persistentHardwareDisk.knownProductImages.get(globalKey);
+  if (isValidProductImageUrl(fromRuntime)) {
+    return fromRuntime;
+  }
+
+  const entityKey = buildEntityKey(cleanBiz, 'products', cleanId);
+  const entity = runtimeEntityRecords.get(entityKey) || persistentHardwareDisk.entityRecords.get(entityKey);
+  if (entity && isValidProductImageUrl(entity.payload?.imageUrl)) {
+    recordKnownProductImage(cleanBiz, cleanId, entity.payload.imageUrl);
+    return entity.payload.imageUrl.trim();
+  }
+
+  const prodSnap = runtimeTableSnapshots.get('products') || persistentHardwareDisk.tableSnapshots.get('products');
+  if (prodSnap && Array.isArray(prodSnap.rows)) {
+    const matched = prodSnap.rows.find(
+      (r: any) =>
+        r &&
+        String(r.id) === cleanId &&
+        (!r.business_id || cleanBiz === 'GLOBAL' || String(r.business_id) === cleanBiz) &&
+        isValidProductImageUrl(r.imageUrl)
+    );
+    if (matched && isValidProductImageUrl(matched.imageUrl)) {
+      recordKnownProductImage(matched.business_id || cleanBiz, cleanId, matched.imageUrl);
+      return matched.imageUrl.trim();
+    }
+  }
+
+  return '';
+}
 
 type SyncListener = (state: SyncDashboardState) => void;
 const dashboardListeners = new Set<SyncListener>();
@@ -304,92 +492,227 @@ export function buildEntityKey(businessId: string, tableName: string, recordId: 
  */
 export async function initOfflineSyncEngine(): Promise<void> {
   if (isEngineInitialized) return;
+  if (initEnginePromise) return initEnginePromise;
 
-  const db = await openBrowserIndexedDB();
-  if (db) {
-    const [snapshots, entities, queue, receipts, backups, conflicts, metaList] = await Promise.all([
-      idbGetAll<{ tableName: string; rows: any[]; updatedAt: string }>(STORE_TABLE_SNAPSHOTS),
-      idbGetAll<DurableEntityRecord>(STORE_ENTITY_RECORDS),
-      idbGetAll<SyncQueueEntry>(STORE_SYNC_QUEUE),
-      idbGetAll<any>(STORE_RECEIPTS),
-      idbGetAll<LocalDatabaseBackup>(STORE_BACKUPS),
-      idbGetAll<ConflictAuditEntry>(STORE_CONFLICTS),
-      idbGetAll<{ key: string; value: any }>(STORE_META),
-    ]);
+  initEnginePromise = (async () => {
+    try {
+      const db = await openBrowserIndexedDB();
+      if (db) {
+        const [snapshots, entities, queue, receipts, backups, conflicts, metaList] = await Promise.all([
+          idbGetAll<{ tableName: string; rows: any[]; updatedAt: string }>(STORE_TABLE_SNAPSHOTS),
+          idbGetAll<DurableEntityRecord>(STORE_ENTITY_RECORDS),
+          idbGetAll<SyncQueueEntry>(STORE_SYNC_QUEUE),
+          idbGetAll<any>(STORE_RECEIPTS),
+          idbGetAll<LocalDatabaseBackup>(STORE_BACKUPS),
+          idbGetAll<ConflictAuditEntry>(STORE_CONFLICTS),
+          idbGetAll<{ key: string; value: any }>(STORE_META),
+        ]);
 
-    snapshots.forEach((s) => {
-      if (s && s.tableName) {
-        runtimeTableSnapshots.set(s.tableName, s);
-        persistentHardwareDisk.tableSnapshots.set(s.tableName, deepClone(s));
-      }
-    });
-    entities.forEach((e) => {
-      if (e && e.key) {
-        runtimeEntityRecords.set(e.key, e);
-        persistentHardwareDisk.entityRecords.set(e.key, deepClone(e));
-      }
-    });
-    queue.forEach((q) => {
-      if (q && q.queueId) {
-        // Recover any interrupted SYNCING items back to PENDING_SYNC on page load
-        const recovered: SyncQueueEntry =
-          q.status === 'SYNCING' ? { ...q, status: 'PENDING_SYNC' } : q;
-        runtimeSyncQueue.set(recovered.queueId, recovered);
-        persistentHardwareDisk.syncQueue.set(recovered.queueId, deepClone(recovered));
-      }
-    });
-    receipts.forEach((r) => {
-      if (r && r.id) {
-        runtimeReceipts.set(String(r.id), r);
-        persistentHardwareDisk.receipts.set(String(r.id), deepClone(r));
-      }
-    });
-    backups.forEach((b) => {
-      if (b && b.backupId) {
-        runtimeBackups.set(b.backupId, b);
-        persistentHardwareDisk.backups.set(b.backupId, deepClone(b));
-      }
-    });
-    conflicts.forEach((c) => {
-      if (c && c.id) {
-        runtimeConflicts.set(c.id, c);
-        persistentHardwareDisk.conflicts.set(c.id, deepClone(c));
-      }
-    });
-    metaList.forEach((m) => {
-      if (m && m.key) {
-        runtimeMeta.set(m.key, m.value);
-        persistentHardwareDisk.meta.set(m.key, deepClone(m.value));
-      }
-    });
-  } else {
-    // Hydrate from persistentHardwareDisk (for Node/Vitest/TSX environments)
-    persistentHardwareDisk.tableSnapshots.forEach((v, k) => runtimeTableSnapshots.set(k, deepClone(v)));
-    persistentHardwareDisk.entityRecords.forEach((v, k) => runtimeEntityRecords.set(k, deepClone(v)));
-    persistentHardwareDisk.syncQueue.forEach((v, k) => {
-      const recovered = v.status === 'SYNCING' ? { ...v, status: 'PENDING_SYNC' as RecordSyncStatus } : v;
-      runtimeSyncQueue.set(k, deepClone(recovered));
-    });
-    persistentHardwareDisk.receipts.forEach((v, k) => runtimeReceipts.set(k, deepClone(v)));
-    persistentHardwareDisk.backups.forEach((v, k) => runtimeBackups.set(k, deepClone(v)));
-    persistentHardwareDisk.conflicts.forEach((v, k) => runtimeConflicts.set(k, deepClone(v)));
-    persistentHardwareDisk.meta.forEach((v, k) => runtimeMeta.set(k, deepClone(v)));
-  }
+        metaList.forEach((m) => {
+          if (m && m.key) {
+            runtimeMeta.set(m.key, m.value);
+            persistentHardwareDisk.meta.set(m.key, deepClone(m.value));
+            if (m.key === KNOWN_PRODUCT_IMAGES_META_KEY && m.value && typeof m.value === 'object') {
+              for (const [imgKey, imgVal] of Object.entries(m.value)) {
+                if (isValidProductImageUrl(imgVal)) {
+                  runtimeKnownProductImages.set(imgKey, imgVal);
+                  persistentHardwareDisk.knownProductImages.set(imgKey, imgVal);
+                }
+              }
+            }
+          }
+        });
 
-  isEngineInitialized = true;
-  notifyDashboardListeners();
+        entities.forEach((e) => {
+          if (e && e.key) {
+            if (e.tableName === 'products' && e.payload) {
+              if (isValidProductImageUrl(e.payload.imageUrl)) {
+                recordKnownProductImage(e.businessId || e.payload.business_id, e.recordId, e.payload.imageUrl);
+              } else {
+                const rescued = resolveKnownProductImage(e.businessId || e.payload.business_id, e.recordId, e.payload.imageUrl);
+                if (rescued) e.payload.imageUrl = rescued;
+              }
+            }
+            runtimeEntityRecords.set(e.key, e);
+            persistentHardwareDisk.entityRecords.set(e.key, deepClone(e));
+          }
+        });
+
+        snapshots.forEach((s) => {
+          if (s && s.tableName) {
+            if (s.tableName === 'products' && Array.isArray(s.rows)) {
+              s.rows = s.rows.map((r: any) => {
+                if (!r || typeof r !== 'object') return r;
+                if (isValidProductImageUrl(r.imageUrl)) {
+                  recordKnownProductImage(r.business_id, r.id, r.imageUrl);
+                  return r;
+                }
+                const rescued = resolveKnownProductImage(r.business_id, r.id, r.imageUrl);
+                return { ...r, imageUrl: rescued };
+              });
+            }
+            runtimeTableSnapshots.set(s.tableName, s);
+            persistentHardwareDisk.tableSnapshots.set(s.tableName, deepClone(s));
+          }
+        });
+
+        queue.forEach((q) => {
+          if (q && q.queueId) {
+            if (q.tableName === 'products' && q.payload && !isValidProductImageUrl(q.payload.imageUrl)) {
+              const rescued = resolveKnownProductImage(q.businessId || q.payload.business_id, q.recordId, q.payload.imageUrl);
+              if (rescued) q.payload.imageUrl = rescued;
+            }
+            // Recover any interrupted SYNCING items back to PENDING_SYNC on page load
+            const recovered: SyncQueueEntry =
+              q.status === 'SYNCING' ? { ...q, status: 'PENDING_SYNC' } : q;
+            runtimeSyncQueue.set(recovered.queueId, recovered);
+            persistentHardwareDisk.syncQueue.set(recovered.queueId, deepClone(recovered));
+          }
+        });
+        receipts.forEach((r) => {
+          if (r && r.id) {
+            runtimeReceipts.set(String(r.id), r);
+            persistentHardwareDisk.receipts.set(String(r.id), deepClone(r));
+          }
+        });
+        backups.forEach((b) => {
+          if (b && b.backupId) {
+            runtimeBackups.set(b.backupId, b);
+            persistentHardwareDisk.backups.set(b.backupId, deepClone(b));
+          }
+        });
+        conflicts.forEach((c) => {
+          if (c && c.id) {
+            runtimeConflicts.set(c.id, c);
+            persistentHardwareDisk.conflicts.set(c.id, deepClone(c));
+          }
+        });
+      } else {
+        // Hydrate from persistentHardwareDisk (for Node/Vitest/TSX environments)
+        persistentHardwareDisk.knownProductImages.forEach((v, k) => runtimeKnownProductImages.set(k, v));
+        persistentHardwareDisk.tableSnapshots.forEach((v, k) => {
+          const cloned = deepClone(v);
+          if (k === 'products' && Array.isArray(cloned?.rows)) {
+            cloned.rows = cloned.rows.map((r: any) => {
+              if (!r || typeof r !== 'object') return r;
+              const img = resolveKnownProductImage(r.business_id, r.id, r.imageUrl);
+              return { ...r, imageUrl: img };
+            });
+          }
+          runtimeTableSnapshots.set(k, cloned);
+        });
+        persistentHardwareDisk.entityRecords.forEach((v, k) => runtimeEntityRecords.set(k, deepClone(v)));
+        persistentHardwareDisk.syncQueue.forEach((v, k) => {
+          const recovered = v.status === 'SYNCING' ? { ...v, status: 'PENDING_SYNC' as RecordSyncStatus } : v;
+          runtimeSyncQueue.set(k, deepClone(recovered));
+        });
+        persistentHardwareDisk.receipts.forEach((v, k) => runtimeReceipts.set(k, deepClone(v)));
+        persistentHardwareDisk.backups.forEach((v, k) => runtimeBackups.set(k, deepClone(v)));
+        persistentHardwareDisk.conflicts.forEach((v, k) => runtimeConflicts.set(k, deepClone(v)));
+        persistentHardwareDisk.meta.forEach((v, k) => runtimeMeta.set(k, deepClone(v)));
+      }
+
+      isEngineInitialized = true;
+      notifyDashboardListeners();
+    } finally {
+      initEnginePromise = null;
+    }
+  })();
+
+  return initEnginePromise;
 }
 
 /**
  * Save full table snapshots to IndexedDB immediately (no 5MB localStorage limit).
+ * Guarantees that compact localStorage placeholders ('__IDB_IMAGE__') never overwrite
+ * durable product images stored in IndexedDB.
  */
-export async function saveTableSnapshotsToIndexedDB(tablesData: Record<string, any[]>): Promise<void> {
+export async function saveTableSnapshotsToIndexedDB(
+  tablesData: Record<string, any[]>,
+  options?: { allowEmptyOverwrite?: boolean }
+): Promise<void> {
+  if (typeof indexedDB !== 'undefined' && !isEngineInitialized) {
+    await initOfflineSyncEngine();
+  }
+
   const now = new Date().toISOString();
   const entries = Object.entries(tablesData);
+  const allowEmpty = Boolean(options?.allowEmptyOverwrite);
 
   for (const [tableName, rows] of entries) {
     if (!Array.isArray(rows)) continue;
-    const clonedRows = deepClone(rows);
+
+    if (rows.length === 0 && !allowEmpty) {
+      const existingSnap =
+        runtimeTableSnapshots.get(tableName) ||
+        persistentHardwareDisk.tableSnapshots.get(tableName);
+      if (existingSnap && Array.isArray(existingSnap.rows) && existingSnap.rows.length > 0) {
+        const pkField = getPrimaryKeyField(tableName);
+        const allExplicitlyDeleted = existingSnap.rows.every((er: any) => {
+          if (!er || er[pkField] === undefined || er[pkField] === null) return true;
+          const biz = String(er.business_id || 'GLOBAL').trim() || 'GLOBAL';
+          const key = buildEntityKey(biz, tableName, er[pkField]);
+          const ent = runtimeEntityRecords.get(key) || persistentHardwareDisk.entityRecords.get(key);
+          return ent?.operation === 'DELETE';
+        });
+        if (!allExplicitlyDeleted) {
+          continue;
+        }
+      }
+    }
+
+    let clonedRows = deepClone(rows);
+
+    if (tableName === 'products' || tableName === 'store_products') {
+      const existingSnap =
+        runtimeTableSnapshots.get(tableName) ||
+        persistentHardwareDisk.tableSnapshots.get(tableName);
+      const existingByKey = new Map<string, any>();
+      if (existingSnap && Array.isArray(existingSnap.rows)) {
+        for (const er of existingSnap.rows) {
+          if (!er || er.id === undefined || er.id === null) continue;
+          const eBiz = String(er.business_id || 'GLOBAL').trim() || 'GLOBAL';
+          existingByKey.set(`${eBiz}::${String(er.id)}`, er);
+        }
+      }
+
+      clonedRows = clonedRows.map((r: any) => {
+        if (!r || typeof r !== 'object') return r;
+        const rBiz = String(r.business_id || 'GLOBAL').trim() || 'GLOBAL';
+        const existingRow = r.id !== undefined && r.id !== null ? existingByKey.get(`${rBiz}::${String(r.id)}`) : undefined;
+        const protectedRow = { ...r };
+
+        if (existingRow) {
+          const existingStock = parseExplicitStockQuantity(existingRow.stock);
+          const incomingStock = parseExplicitStockQuantity(protectedRow.stock);
+          if (incomingStock === null && existingStock !== null) {
+            protectedRow.stock = existingStock;
+          } else if (
+            incomingStock === 0 &&
+            existingStock !== null &&
+            existingStock > 0 &&
+            protectedRow.is_service !== 1 &&
+            !hasExplicitZeroStockMutation(rBiz, tableName, protectedRow.id)
+          ) {
+            protectedRow.stock = existingStock;
+          }
+        }
+
+        if (tableName === 'products') {
+          if (isValidProductImageUrl(protectedRow.imageUrl)) {
+            recordKnownProductImage(protectedRow.business_id, protectedRow.id, protectedRow.imageUrl);
+          } else {
+            protectedRow.imageUrl = resolveKnownProductImage(
+              protectedRow.business_id,
+              protectedRow.id,
+              protectedRow.imageUrl
+            );
+          }
+        }
+        return protectedRow;
+      });
+    }
+
     const record = { tableName, rows: clonedRows, updatedAt: now };
     runtimeTableSnapshots.set(tableName, record);
     persistentHardwareDisk.tableSnapshots.set(tableName, deepClone(record));
@@ -416,6 +739,9 @@ export async function loadTableSnapshotsFromIndexedDB(
     for (const row of baseRows) {
       if (row && row[pkField] !== undefined && row[pkField] !== null) {
         const biz = String(row.business_id || 'GLOBAL');
+        if (tableName === 'products') {
+          row.imageUrl = resolveKnownProductImage(biz, row[pkField], row.imageUrl);
+        }
         rowMap.set(`${biz}::${String(row[pkField])}`, row);
       }
     }
@@ -428,9 +754,18 @@ export async function loadTableSnapshotsFromIndexedDB(
         return;
       }
       const existing = rowMap.get(mapKey);
+      const entityPayload = deepClone(entity.payload);
+      if (tableName === 'products' && entityPayload) {
+        entityPayload.imageUrl = resolveKnownProductImage(
+          entity.businessId || entityPayload.business_id,
+          entity.recordId,
+          isValidProductImageUrl(entityPayload.imageUrl) ? entityPayload.imageUrl : existing?.imageUrl
+        );
+      }
+
       if (!existing) {
         rowMap.set(mapKey, {
-          ...deepClone(entity.payload),
+          ...entityPayload,
           sync_status: entity.syncStatus,
           version: entity.version,
           updated_at: entity.updatedAt,
@@ -447,11 +782,20 @@ export async function loadTableSnapshotsFromIndexedDB(
         ) {
           rowMap.set(mapKey, {
             ...existing,
-            ...deepClone(entity.payload),
+            ...entityPayload,
             sync_status: entity.syncStatus,
             version: entity.version,
             updated_at: entity.updatedAt,
             updated_by: entity.updatedBy,
+          });
+        } else if (
+          tableName === 'products' &&
+          !isValidProductImageUrl(existing.imageUrl) &&
+          isValidProductImageUrl(entityPayload?.imageUrl)
+        ) {
+          rowMap.set(mapKey, {
+            ...existing,
+            imageUrl: entityPayload.imageUrl,
           });
         }
       }
@@ -481,6 +825,9 @@ export function getHydratedTableSnapshotsSync(tableNames: string[]): Record<stri
     for (const row of baseRows) {
       if (row && row[pkField] !== undefined && row[pkField] !== null) {
         const biz = String(row.business_id || 'GLOBAL');
+        if (tableName === 'products') {
+          row.imageUrl = resolveKnownProductImage(biz, row[pkField], row.imageUrl);
+        }
         rowMap.set(`${biz}::${String(row[pkField])}`, row);
       }
     }
@@ -493,9 +840,18 @@ export function getHydratedTableSnapshotsSync(tableNames: string[]): Record<stri
         return;
       }
       const existing = rowMap.get(mapKey);
+      const entityPayload = deepClone(entity.payload);
+      if (tableName === 'products' && entityPayload) {
+        entityPayload.imageUrl = resolveKnownProductImage(
+          entity.businessId || entityPayload.business_id,
+          entity.recordId,
+          isValidProductImageUrl(entityPayload.imageUrl) ? entityPayload.imageUrl : existing?.imageUrl
+        );
+      }
+
       if (!existing) {
         rowMap.set(mapKey, {
-          ...deepClone(entity.payload),
+          ...entityPayload,
           sync_status: entity.syncStatus,
           version: entity.version,
           updated_at: entity.updatedAt,
@@ -506,11 +862,20 @@ export function getHydratedTableSnapshotsSync(tableNames: string[]): Record<stri
         if (entity.syncStatus === 'PENDING_SYNC' || entity.version >= existingVersion) {
           rowMap.set(mapKey, {
             ...existing,
-            ...deepClone(entity.payload),
+            ...entityPayload,
             sync_status: entity.syncStatus,
             version: entity.version,
             updated_at: entity.updatedAt,
             updated_by: entity.updatedBy,
+          });
+        } else if (
+          tableName === 'products' &&
+          !isValidProductImageUrl(existing.imageUrl) &&
+          isValidProductImageUrl(entityPayload?.imageUrl)
+        ) {
+          rowMap.set(mapKey, {
+            ...existing,
+            imageUrl: entityPayload.imageUrl,
           });
         }
       }
@@ -538,6 +903,7 @@ export function enqueueRecordMutation(params: {
   operation: 'UPSERT' | 'DELETE';
   payload: Record<string, any>;
   updatedBy?: string;
+  explicitZeroStock?: boolean;
 }): DurableEntityRecord {
   const cleanBiz = String(params.businessId || params.payload?.business_id || 'GLOBAL').trim() || 'GLOBAL';
   const cleanStore = String(params.storeId || params.payload?.store_id || 'MAIN').trim() || 'MAIN';
@@ -564,6 +930,55 @@ export function enqueueRecordMutation(params: {
     updated_at: now,
     updated_by: actor,
   };
+
+  if ((params.tableName === 'products' || params.tableName === 'store_products') && params.operation !== 'DELETE') {
+    const snapForTable = runtimeTableSnapshots.get(params.tableName) || persistentHardwareDisk.tableSnapshots.get(params.tableName);
+    const snapMatch = snapForTable && Array.isArray(snapForTable.rows)
+      ? snapForTable.rows.find(
+          (r: any) =>
+            r &&
+            String(r.id) === cleanRecordId &&
+            (!r.business_id || String(r.business_id) === cleanBiz)
+        )
+      : undefined;
+    const existingStock =
+      parseExplicitStockQuantity(existing?.payload?.stock) ??
+      parseExplicitStockQuantity(snapMatch?.stock);
+    const incomingStock = parseExplicitStockQuantity(enrichedPayload.stock);
+
+    if (incomingStock === null) {
+      if (existingStock !== null) {
+        enrichedPayload.stock = existingStock;
+      }
+    } else if (incomingStock > 0) {
+      clearExplicitZeroStockMutation(cleanBiz, params.tableName, cleanRecordId);
+      delete enrichedPayload._explicit_zero_stock;
+    } else if (incomingStock === 0) {
+      if (params.explicitZeroStock) {
+        markExplicitZeroStockMutation(cleanBiz, params.tableName, cleanRecordId);
+        enrichedPayload._explicit_zero_stock = true;
+      } else if (
+        existingStock !== null &&
+        existingStock > 0 &&
+        enrichedPayload.is_service !== 1 &&
+        !hasExplicitZeroStockMutation(cleanBiz, params.tableName, cleanRecordId)
+      ) {
+        enrichedPayload.stock = existingStock;
+      }
+    }
+  }
+
+  if (params.tableName === 'products') {
+    if (isValidProductImageUrl(enrichedPayload.imageUrl)) {
+      recordKnownProductImage(cleanBiz, cleanRecordId, enrichedPayload.imageUrl);
+    } else {
+      enrichedPayload.imageUrl = resolveKnownProductImage(
+        cleanBiz,
+        cleanRecordId,
+        existing?.payload?.imageUrl
+      );
+    }
+  }
 
   const entityRecord: DurableEntityRecord = {
     key,
@@ -931,7 +1346,11 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
   for (const row of localRows) {
     if (!row || row[pkField] === undefined || row[pkField] === null) continue;
     const rowBiz = String(row.business_id || cleanBiz);
-    localMap.set(`${rowBiz}::${String(row[pkField])}`, deepClone(row));
+    const cloned = deepClone(row);
+    if (tableName === 'products') {
+      cloned.imageUrl = resolveKnownProductImage(rowBiz, cloned[pkField], cloned.imageUrl);
+    }
+    localMap.set(`${rowBiz}::${String(row[pkField])}`, cloned);
   }
 
   // Also fold in any durable entity records from IndexedDB for this table so even if AlaSQL
@@ -943,14 +1362,29 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
     if (entity.operation === 'DELETE') return;
     const current = localMap.get(mapKey);
     if (!current || entity.syncStatus !== 'SYNCED' || entity.version >= Number(current.version || 0)) {
-      localMap.set(mapKey, {
+      const mergedEntityRow: Record<string, any> = {
         ...(current || {}),
         ...deepClone(entity.payload),
         sync_status: entity.syncStatus,
         version: entity.version,
         updated_at: entity.updatedAt,
         updated_by: entity.updatedBy,
-      });
+      };
+      if (tableName === 'products') {
+        mergedEntityRow.imageUrl = resolveKnownProductImage(
+          entity.businessId,
+          entity.recordId,
+          isValidProductImageUrl(entity.payload?.imageUrl) ? entity.payload.imageUrl : current?.imageUrl
+        );
+      }
+      localMap.set(mapKey, mergedEntityRow);
+    } else if (
+      tableName === 'products' &&
+      !isValidProductImageUrl(current.imageUrl) &&
+      isValidProductImageUrl(entity.payload?.imageUrl)
+    ) {
+      current.imageUrl = resolveKnownProductImage(entity.businessId, entity.recordId, entity.payload.imageUrl);
+      localMap.set(mapKey, current);
     }
   });
 
@@ -971,6 +1405,13 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
     const mapKey = `${rowBiz}::${recId}`;
     const entityKey = buildEntityKey(rowBiz, tableName, recId);
 
+    if (tableName === 'products' && isValidProductImageUrl(remoteRow.imageUrl)) {
+      // Only seed known image if we don't already have a newer local pending image
+      if (!runtimeKnownProductImages.has(`${rowBiz}::${recId}`)) {
+        recordKnownProductImage(rowBiz, recId, remoteRow.imageUrl);
+      }
+    }
+
     const entityMeta = runtimeEntityRecords.get(entityKey) || persistentHardwareDisk.entityRecords.get(entityKey);
     const queueEntry = runtimeSyncQueue.get(entityKey) || persistentHardwareDisk.syncQueue.get(entityKey);
 
@@ -984,12 +1425,15 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
     const localRow = mergedMap.get(mapKey);
     if (!localRow) {
       // New record from remote device
-      const acceptedRemote = {
+      const acceptedRemote: Record<string, any> = {
         ...deepClone(remoteRow),
         sync_status: 'SYNCED',
         version: Number(remoteRow.version || 1),
         updated_at: remoteRow.updated_at || remoteRow.updatedAt || new Date().toISOString(),
       };
+      if (tableName === 'products') {
+        acceptedRemote.imageUrl = resolveKnownProductImage(rowBiz, recId, remoteRow.imageUrl);
+      }
       mergedMap.set(mapKey, acceptedRemote);
       continue;
     }
@@ -1010,6 +1454,13 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
 
     // Rule 2: Local record has unsynchronised changes -> ALWAYS protect local record
     if (localSyncStatus === 'PENDING_SYNC' || localSyncStatus === 'FAILED_SYNC' || localSyncStatus === 'SYNCING') {
+      if (tableName === 'products' && !isValidProductImageUrl(localRow.imageUrl)) {
+        const rescuedImg = resolveKnownProductImage(rowBiz, recId, remoteRow.imageUrl);
+        if (rescuedImg) {
+          localRow.imageUrl = rescuedImg;
+          mergedMap.set(mapKey, localRow);
+        }
+      }
       preservedLocalCount++;
       const conflict: ConflictAuditEntry = {
         id: `conf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1036,6 +1487,13 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
     const isLocalNewerByTimestamp = localTime > 0 && (remoteTime === 0 || localTime > remoteTime);
 
     if (isLocalNewerByVersion || isLocalNewerByTimestamp) {
+      if (tableName === 'products' && !isValidProductImageUrl(localRow.imageUrl)) {
+        const rescuedImg = resolveKnownProductImage(rowBiz, recId, remoteRow.imageUrl);
+        if (rescuedImg) {
+          localRow.imageUrl = rescuedImg;
+          mergedMap.set(mapKey, localRow);
+        }
+      }
       preservedLocalCount++;
       const conflict: ConflictAuditEntry = {
         id: `conf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1057,15 +1515,66 @@ export function mergeRemoteRecordsWithConflictProtection(params: {
       continue;
     }
 
-    // Rule 4: Remote is same or newer -> merge non-empty remote fields while protecting non-empty local images/fields if remote has empty ones
+    // Rule 4: Remote is same or newer -> merge non-empty remote fields while protecting non-empty local images/stock if remote has empty or unverified zero values
     const mergedRow: Record<string, any> = { ...localRow };
+    const isStockTable = tableName === 'products' || tableName === 'store_products';
+    const existingLocalStock = isStockTable ? parseExplicitStockQuantity(localRow.stock) : null;
+    const isRemoteStrictlyNewer =
+      (remoteTime > 0 && remoteTime > localTime) ||
+      (remoteRow.version !== undefined && remoteVersion > localVersion);
+
     for (const [k, v] of Object.entries(remoteRow)) {
       if (v === undefined || v === null) continue;
-      if (k === 'imageUrl' && String(v).trim() === '' && localRow.imageUrl) {
-        // Keep existing local product image if remote sent blank
+      if (k === 'imageUrl') {
+        if (!isValidProductImageUrl(v)) {
+          // Remote sent '' or '__IDB_IMAGE__': keep valid local/known product image
+          mergedRow.imageUrl = resolveKnownProductImage(rowBiz, recId, localRow.imageUrl);
+          continue;
+        }
+        recordKnownProductImage(rowBiz, recId, v);
+      }
+      if (isStockTable && k === 'stock') {
+        const parsedRemoteStock = parseExplicitStockQuantity(v);
+        if (parsedRemoteStock === null) {
+          // Never overwrite existing stock with empty/null/NaN value
+          continue;
+        }
+        if (
+          parsedRemoteStock === 0 &&
+          existingLocalStock !== null &&
+          existingLocalStock > 0 &&
+          localRow.is_service !== 1 &&
+          !isRemoteStrictlyNewer &&
+          remoteRow._explicit_zero_stock !== true
+        ) {
+          // Never silently replace existing positive stock with an unverified zero
+          preservedLocalCount++;
+          const stockConflict: ConflictAuditEntry = {
+            id: `conf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            businessId: rowBiz,
+            tableName,
+            recordId: recId,
+            localVersion,
+            remoteVersion,
+            localUpdatedAt,
+            remoteUpdatedAt,
+            resolution: 'KEPT_LOCAL_NEWER',
+            details: `Protected existing stock (${existingLocalStock}) on ${tableName}#${recId} from unverified remote zero overwrite.`,
+            detectedAt: new Date().toISOString(),
+          };
+          conflictsDetected.push(stockConflict);
+          runtimeConflicts.set(stockConflict.id, stockConflict);
+          persistentHardwareDisk.conflicts.set(stockConflict.id, deepClone(stockConflict));
+          void idbPut(STORE_CONFLICTS, stockConflict);
+          continue;
+        }
+        mergedRow.stock = parsedRemoteStock;
         continue;
       }
       mergedRow[k] = v;
+    }
+    if (tableName === 'products' && !isValidProductImageUrl(mergedRow.imageUrl)) {
+      mergedRow.imageUrl = resolveKnownProductImage(rowBiz, recId, localRow.imageUrl);
     }
     mergedRow.sync_status = 'SYNCED';
     mergedRow.version = Math.max(localVersion, remoteVersion);
@@ -1514,6 +2023,7 @@ export async function simulateBrowserColdRestart(): Promise<void> {
   runtimeBackups = new Map();
   runtimeConflicts = new Map();
   runtimeMeta = new Map();
+  runtimeKnownProductImages = new Map();
   processedSaleOrderIds.clear();
   isEngineInitialized = false;
   await initOfflineSyncEngine();
