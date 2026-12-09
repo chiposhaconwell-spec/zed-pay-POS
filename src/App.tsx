@@ -168,7 +168,18 @@ export default function App() {
   const [userPermissions, setUserPermissions] = useState<UserPermissions>(() =>
     loadSessionPermissionsFromStorage(localStorage.getItem('logged_in_user_role'))
   );
-  const [activeStore, setActiveStore] = useState<string>('');
+  const [activeStore, setActiveStore] = useState<string>(() => {
+    try {
+      if (getSavedSuperAdminSession()) return '';
+      if (localStorage.getItem('pos_authenticated_session') !== 'true') return '';
+      const rawBiz = localStorage.getItem('active_business_profile');
+      const parsedBiz = rawBiz ? JSON.parse(rawBiz) : null;
+      const savedBizId = String(parsedBiz?.id || '').trim();
+      return (savedBizId ? loadScopedActiveBranch(savedBizId) : '') || localStorage.getItem('active_store_branch') || '';
+    } catch {
+      return localStorage.getItem('active_store_branch') || '';
+    }
+  });
 
   // Navigation Drawer state (3-lines hamburger)
   const [showNavDrawer, setShowNavDrawer] = useState(false);
@@ -536,7 +547,11 @@ export default function App() {
           setSettings(scopedSettings);
 
           const savedStore = loadScopedActiveBranch(match.id) || localStorage.getItem('active_store_branch') || '';
+          activeBusinessRef.current = match;
+          userRoleRef.current = savedRole;
+          isAuthenticatedSessionRef.current = true;
           if (savedStore) {
+            activeStoreRef.current = savedStore;
             setActiveStore(savedStore);
           }
 
@@ -785,15 +800,41 @@ export default function App() {
   }, []);
 
   const isRegisteringBusinessRef = useRef(false);
+  const activeBusinessRef = useRef(activeBusiness);
+  activeBusinessRef.current = activeBusiness;
+  const activeStoreRef = useRef(activeStore);
+  activeStoreRef.current = activeStore;
+  const userRoleRef = useRef(userRole);
+  userRoleRef.current = userRole;
+  const accessibleStoreIdsRef = useRef(accessibleStoreIds);
+  accessibleStoreIdsRef.current = accessibleStoreIds;
+  const isAuthenticatedSessionRef = useRef(isAuthenticatedSession);
+  isAuthenticatedSessionRef.current = isAuthenticatedSession;
 
   const loadBusinessData = () => {
     // 1. Fetch deduplicated, non-deleted businesses which exist in DB (no preseeded fallback)
     const bizRows = dedupeAndCleanBusinessesTable();
     setBusinesses(bizRows);
 
-    if (activeBusiness?.id && isBusinessPermanentlyDeleted(activeBusiness.id)) {
-      purgeBusinessFromLocalDatabase(activeBusiness.id);
+    // Always read the latest session refs (prevents stale closures in async sync callbacks from wiping activeStore)
+    let latestBiz = activeBusinessRef.current;
+    const hasSavedAuthSession =
+      localStorage.getItem('pos_authenticated_session') === 'true' &&
+      Boolean(localStorage.getItem('active_business_profile'));
+
+    if (!latestBiz?.id && hasSavedAuthSession) {
+      try {
+        const parsed = JSON.parse(localStorage.getItem('active_business_profile') || 'null');
+        if (parsed?.id) latestBiz = parsed;
+      } catch {}
+    }
+
+    if (latestBiz?.id && isBusinessPermanentlyDeleted(latestBiz.id)) {
+      purgeBusinessFromLocalDatabase(latestBiz.id);
       const cleared = { id: '', name: '', owner: '', email: '' };
+      activeBusinessRef.current = cleared;
+      activeStoreRef.current = '';
+      isAuthenticatedSessionRef.current = false;
       setActiveBusiness(cleared);
       setIsAuthenticatedSession(false);
       setStores([]);
@@ -802,7 +843,7 @@ export default function App() {
     }
 
     // Scope staff members strictly to active business
-    const targetBizId = getActiveBusinessId(activeBusiness?.id);
+    const targetBizId = getActiveBusinessId(latestBiz?.id);
     const staffRes = targetBizId
       ? runSql(`SELECT * FROM staff WHERE business_id = '${sqlEsc(targetBizId)}' ORDER BY id ASC`, 'App: Query staff accounts')
       : { success: true, data: [] };
@@ -812,18 +853,18 @@ export default function App() {
       setStaffMembers([]);
     }
 
-    let currentBiz = activeBusiness;
-    if (bizRows.length > 0 && isAuthenticatedSession && activeBusiness.id) {
-      const matched = bizRows.find((b: any) => b.id === activeBusiness.id);
+    let currentBiz = latestBiz;
+    const latestAuth = isAuthenticatedSessionRef.current || hasSavedAuthSession;
+    if (bizRows.length > 0 && latestAuth && latestBiz.id) {
+      const matched = bizRows.find((b: any) => b.id === latestBiz.id);
       if (matched) {
         currentBiz = matched;
       }
-    } else if (bizRows.length === 0 && activeBusiness.id) {
-      const hasSavedAuthSession =
-        localStorage.getItem('pos_authenticated_session') === 'true' &&
-        Boolean(localStorage.getItem('active_business_profile'));
+    } else if (bizRows.length === 0 && latestBiz.id) {
       if (!hasSavedAuthSession) {
         currentBiz = { id: '', name: '', owner: '', email: '' };
+        activeBusinessRef.current = currentBiz;
+        isAuthenticatedSessionRef.current = false;
         setActiveBusiness(currentBiz);
         setIsAuthenticatedSession(false);
       }
@@ -832,18 +873,59 @@ export default function App() {
     // 2. Fetch stores from the single central branches database (strictly scoped to currentBiz.id)
     const allStores = currentBiz?.id ? getCentralBranches(currentBiz.id) : [];
     setStores(allStores);
+
+    const latestRole = userRoleRef.current || localStorage.getItem('logged_in_user_role') || 'owner';
+    const latestAccessibleIds = accessibleStoreIdsRef.current;
+    const persistedStore = currentBiz?.id
+      ? (loadScopedActiveBranch(currentBiz.id) || localStorage.getItem('active_store_branch') || '')
+      : '';
+    const lockedStore = (activeStoreRef.current || persistedStore || '').trim();
+
     if (currentBiz && currentBiz.id && allStores.length > 0) {
-      const permittedStores = (userRole !== 'owner' && accessibleStoreIds.length > 0)
-        ? allStores.filter((s: any) => accessibleStoreIds.includes(s.id))
+      const permittedStores = (latestRole !== 'owner' && latestAccessibleIds.length > 0)
+        ? allStores.filter((s: any) => latestAccessibleIds.includes(s.id))
         : allStores;
       const listToUse = permittedStores.length > 0 ? permittedStores : allStores;
-      const exists = listToUse.find((s: any) => s.id === activeStore);
-      if (!exists) {
+
+      if (lockedStore) {
+        // Maintain the logged-in store unless the user explicitly switches or their role no longer permits it
+        const exactMatch = listToUse.find((s: any) => s.id === lockedStore);
+        const ciMatch = exactMatch || listToUse.find((s: any) => String(s.id || '').toLowerCase() === lockedStore.toLowerCase());
+        if (ciMatch) {
+          if (activeStoreRef.current !== ciMatch.id) {
+            activeStoreRef.current = ciMatch.id;
+            setActiveStore(ciMatch.id);
+          }
+          if (persistedStore !== ciMatch.id) {
+            saveScopedActiveBranch(currentBiz.id, ciMatch.id);
+          }
+        } else {
+          const isPlaceholderMain = lockedStore.toLowerCase() === 'main';
+          const isExplicitlyDisallowedForStaff =
+            latestRole !== 'owner' &&
+            latestAccessibleIds.length > 0 &&
+            !latestAccessibleIds.some((id) => String(id || '').toLowerCase() === lockedStore.toLowerCase());
+          if (isPlaceholderMain || isExplicitlyDisallowedForStaff) {
+            const nextStore = listToUse[0].id;
+            activeStoreRef.current = nextStore;
+            setActiveStore(nextStore);
+            saveScopedActiveBranch(currentBiz.id, nextStore);
+          } else if (activeStoreRef.current !== lockedStore) {
+            // Keep lockedStore intact (never silently auto-switch off a logged-in branch during sync)
+            activeStoreRef.current = lockedStore;
+            setActiveStore(lockedStore);
+          }
+        }
+      } else {
+        // No store was selected yet: pick the tenant's store and persist it
         const nextStore = listToUse[0].id;
+        activeStoreRef.current = nextStore;
         setActiveStore(nextStore);
         saveScopedActiveBranch(currentBiz.id, nextStore);
       }
-    } else {
+    } else if (!currentBiz?.id && !hasSavedAuthSession) {
+      // Only clear activeStore when genuinely logged out — never during async hydration/reconciliation
+      activeStoreRef.current = '';
       setActiveStore('');
     }
   };
@@ -1162,6 +1244,11 @@ export default function App() {
       });
       setUnlockedWorkspaces(nextUnlocked);
 
+      activeBusinessRef.current = newlyRegisteredBusiness;
+      accessibleStoreIdsRef.current = [];
+      activeStoreRef.current = storeId;
+      userRoleRef.current = 'owner';
+      isAuthenticatedSessionRef.current = true;
       setActiveBusiness(newlyRegisteredBusiness);
       setAccessibleStoreIds([]);
       setActiveStore(storeId);
@@ -1257,8 +1344,8 @@ export default function App() {
     const availableStores = permittedStores.length > 0 ? permittedStores : allStores;
 
     let chosenBranch = '';
+    const savedScopedBranch = loadScopedActiveBranch(bizRow.id);
     if (availableStores.length > 0) {
-      const savedScopedBranch = loadScopedActiveBranch(bizRow.id);
       if (options?.explicitBranch && availableStores.some((s: any) => s.id === options.explicitBranch)) {
         chosenBranch = options.explicitBranch;
       } else if (savedScopedBranch && availableStores.some((s: any) => s.id === savedScopedBranch)) {
@@ -1268,6 +1355,12 @@ export default function App() {
       } else {
         chosenBranch = availableStores[0].id;
       }
+    } else {
+      // Preserve explicit or previously saved store while remote store records hydrate
+      chosenBranch =
+        options?.explicitBranch ||
+        savedScopedBranch ||
+        (ws.storeId && ws.storeId !== 'main' ? ws.storeId : '');
     }
 
     // Isolate settings & ZRA config strictly to this businessId
@@ -1276,7 +1369,9 @@ export default function App() {
     scopedSettings.zraConfig = scopedZra;
 
     saveScopedBusinessSettings(bizRow.id, scopedSettings);
-    saveScopedActiveBranch(bizRow.id, chosenBranch);
+    if (chosenBranch) {
+      saveScopedActiveBranch(bizRow.id, chosenBranch);
+    }
 
     localStorage.setItem('active_business_profile', JSON.stringify(activeBizObj));
     localStorage.setItem('pos_authenticated_session', 'true');
@@ -1292,6 +1387,13 @@ export default function App() {
       localStorage.setItem('shift_active_' + chosenBranch, 'true');
     }
 
+    // Synchronize refs immediately so background sync callbacks never read stale pre-login store/business state
+    activeBusinessRef.current = activeBizObj;
+    accessibleStoreIdsRef.current = allowedBranches;
+    activeStoreRef.current = chosenBranch;
+    userRoleRef.current = normRole;
+    isAuthenticatedSessionRef.current = true;
+
     setSettings(scopedSettings);
     setActiveBusiness(activeBizObj);
     setAccessibleStoreIds(allowedBranches);
@@ -1305,8 +1407,11 @@ export default function App() {
     setShowWorkspaceDropdown(false);
     setActiveTab2('billing');
 
-    if (options?.promptBranchGate && !options?.explicitBranch && availableStores.length > 0) {
+    // Only prompt branch selection when the tenant has MORE than one store and did not already pick a branch
+    if (options?.promptBranchGate && !options?.explicitBranch && availableStores.length > 1) {
       setShowBranchChoiceGate(true);
+    } else {
+      setShowBranchChoiceGate(false);
     }
 
     if (!options?.skipFirebaseReauth && ws.credentialHash) {
@@ -1675,7 +1780,7 @@ export default function App() {
               }).catch(() => {});
             }
 
-            loadBusinessData();
+            setSqlSeedTrigger(prev => prev + 1);
             updateBadgeCounts();
           } catch (bgErr) {
             console.warn('Background workspace sync notice:', bgErr);
@@ -1810,6 +1915,11 @@ export default function App() {
     setShowUnlockWorkspaceModal(false);
     setIsCreatingNewWorkspace(false);
     setSettings(DEFAULT_SETTINGS);
+    activeBusinessRef.current = { id: '', name: '', owner: '', email: '' };
+    activeStoreRef.current = '';
+    accessibleStoreIdsRef.current = [];
+    userRoleRef.current = 'owner';
+    isAuthenticatedSessionRef.current = false;
     setActiveBusiness({ id: '', name: '', owner: '', email: '' });
     setActiveStore('');
     setStores([]);
@@ -1868,10 +1978,15 @@ export default function App() {
     : stores;
 
   const handleSwitchBranch = (branchId: string) => {
-    setActiveStore(branchId);
-    saveScopedActiveBranch(activeBusiness?.id || '', branchId);
-    localStorage.setItem('pos_shift_active', 'true');
-    localStorage.setItem('shift_active_' + branchId, 'true');
+    const cleanBranch = String(branchId || '').trim();
+    if (cleanBranch === activeStoreRef.current) return;
+    activeStoreRef.current = cleanBranch;
+    setActiveStore(cleanBranch);
+    saveScopedActiveBranch(activeBusinessRef.current?.id || activeBusiness?.id || '', cleanBranch);
+    if (cleanBranch) {
+      localStorage.setItem('pos_shift_active', 'true');
+      localStorage.setItem('shift_active_' + cleanBranch, 'true');
+    }
     setSqlSeedTrigger(prev => prev + 1);
     updateBadgeCounts();
     window.dispatchEvent(new Event('pos_data_updated'));
@@ -2418,17 +2533,26 @@ export default function App() {
               <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider font-mono hidden md:inline">Branch:</span>
               <select
                 value={activeStore}
-                disabled={accessibleStores.length === 0}
+                disabled={accessibleStores.length === 0 && !activeStore}
                 onChange={(e) => handleSwitchBranch(e.target.value)}
                 title="Switch active branch (Only branches your account has access to are shown)"
                 className="bg-transparent text-emerald-300 text-[11px] sm:text-xs font-black pr-1 py-0.5 focus:outline-hidden cursor-pointer uppercase font-sans"
               >
                 {accessibleStores.length === 0 ? (
-                  <option value="" className="bg-slate-900 text-slate-300">No Branch Setup</option>
+                  activeStore ? (
+                    <option value={activeStore} className="bg-slate-900 text-slate-100">{activeStore}</option>
+                  ) : (
+                    <option value="" className="bg-slate-900 text-slate-300">No Branch Setup</option>
+                  )
                 ) : (
-                  accessibleStores.map(st => (
-                    <option key={st.id} value={st.id} className="bg-slate-900 text-slate-100">{st.name}</option>
-                  ))
+                  <>
+                    {activeStore && !accessibleStores.some((st: any) => st.id === activeStore) && (
+                      <option value={activeStore} className="bg-slate-900 text-slate-100">{activeStore}</option>
+                    )}
+                    {accessibleStores.map(st => (
+                      <option key={st.id} value={st.id} className="bg-slate-900 text-slate-100">{st.name}</option>
+                    ))}
+                  </>
                 )}
               </select>
             </div>
@@ -2712,7 +2836,7 @@ export default function App() {
                       setSettings={setSettings}
                       onRefreshDatabase={handleRefreshDatabase}
                       activeStore={activeStore}
-                      setActiveStore={setActiveStore}
+                      setActiveStore={handleSwitchBranch}
                       userRole={userRole}
                       userPermissions={userPermissions}
                       activeBusiness={activeBusiness}
@@ -2937,17 +3061,26 @@ export default function App() {
                   <select
                     value={activeStore}
                     onChange={(e) => handleSwitchBranch(e.target.value)}
-                    disabled={accessibleStores.length === 0}
+                    disabled={accessibleStores.length === 0 && !activeStore}
                     className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-extrabold text-slate-900 uppercase cursor-pointer focus:outline-hidden focus:border-indigo-500"
                   >
                     {accessibleStores.length === 0 ? (
-                      <option value="">No Branch Configured</option>
+                      activeStore ? (
+                        <option value={activeStore}>{activeStore}</option>
+                      ) : (
+                        <option value="">No Branch Configured</option>
+                      )
                     ) : (
-                      accessibleStores.map((st: any) => (
-                        <option key={st.id} value={st.id}>
-                          {st.name} {st.location ? `— ${st.location}` : ''}
-                        </option>
-                      ))
+                      <>
+                        {activeStore && !accessibleStores.some((st: any) => st.id === activeStore) && (
+                          <option value={activeStore}>{activeStore}</option>
+                        )}
+                        {accessibleStores.map((st: any) => (
+                          <option key={st.id} value={st.id}>
+                            {st.name} {st.location ? `— ${st.location}` : ''}
+                          </option>
+                        ))}
+                      </>
                     )}
                   </select>
                 </div>

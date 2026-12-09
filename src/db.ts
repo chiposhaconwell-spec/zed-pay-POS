@@ -606,13 +606,17 @@ export function getActiveBusinessId(explicitBusinessId?: string): string {
 export function getActiveStoreId(explicitStoreId?: string, explicitBusinessId?: string): string {
   const cleanExplicit = String(explicitStoreId || '').trim();
   if (cleanExplicit) return cleanExplicit;
+  const bizId = getActiveBusinessId(explicitBusinessId);
   if (typeof localStorage !== 'undefined') {
+    const scopedActive = bizId ? localStorage.getItem(`active_store_branch_${bizId}`) : '';
+    if (scopedActive && scopedActive.trim() && scopedActive.trim().toLowerCase() !== 'all') {
+      return scopedActive.trim();
+    }
     const active = localStorage.getItem('active_store_branch') || localStorage.getItem('pos_active_store');
     if (active && active.trim() && active.trim().toLowerCase() !== 'all') {
       return active.trim();
     }
   }
-  const bizId = getActiveBusinessId(explicitBusinessId);
   try {
     const rawStores = (alasql as any)?.tables?.stores?.data as any[] | undefined;
     if (Array.isArray(rawStores) && rawStores.length > 0) {

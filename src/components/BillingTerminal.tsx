@@ -841,6 +841,8 @@ export default function BillingTerminal({
   const [loginEmail, setLoginEmail] = useState<string>('');
   const [loginPassword, setLoginPassword] = useState<string>('');
   const [selectedLoginStore, setSelectedLoginStore] = useState<string>(activeStore);
+  const activeStoreRef = React.useRef<string>(activeStore);
+  activeStoreRef.current = activeStore;
   const [loginStores, setLoginStores] = useState<any[]>([]);
   const [shiftLoginError, setShiftLoginError] = useState<string | null>(null);
 
@@ -857,9 +859,16 @@ export default function BillingTerminal({
         : centralStores;
       const finalStores = filteredStores.length > 0 ? filteredStores : centralStores;
       setLoginStores(finalStores);
-      if (!selectedLoginStore || !finalStores.some((s: any) => s.id === selectedLoginStore)) {
-        setSelectedLoginStore(finalStores[0].id);
-      }
+      setSelectedLoginStore((prev) => {
+        const currentActive = activeStoreRef.current;
+        if (currentActive && finalStores.some((s: any) => s.id === currentActive)) {
+          return prev && finalStores.some((s: any) => s.id === prev) ? prev : currentActive;
+        }
+        if (prev && finalStores.some((s: any) => s.id === prev)) {
+          return prev;
+        }
+        return currentActive || finalStores[0].id;
+      });
     } else {
       setLoginStores([]);
     }
@@ -5055,13 +5064,11 @@ export default function BillingTerminal({
                   const userRoleFound = normalizeRole(authResult.roleFound);
                   const userPermsFound = authResult.permissionsFound || buildUserPermissions({ role: userRoleFound });
 
-                  // Determine store to activate from central branches database
+                  // Maintain the currently logged-in branch unless the user explicitly selected another branch
                   let targetStoreId = selectedLoginStore || activeStore;
                   const centralList = getCentralBranches();
-                  if (centralList.length > 0) {
-                    if (!targetStoreId || !centralList.some((s: any) => s.id === targetStoreId)) {
-                      targetStoreId = centralList[0].id;
-                    }
+                  if (centralList.length > 0 && !targetStoreId) {
+                    targetStoreId = centralList[0].id;
                   }
 
                   // 3. Open the selected store's shift without overwriting other branches' floats
@@ -5091,8 +5098,8 @@ export default function BillingTerminal({
                   );
                   saveSessionPermissionsToStorage(userPermsFound, userRoleFound);
 
-                  // 4. Callback props to update main App state dynamically
-                  if (targetStoreId) {
+                  // 4. Only switch branches if the selected branch actually differs from the active branch
+                  if (targetStoreId && targetStoreId !== activeStore) {
                     onStoreChange?.(targetStoreId);
                   }
                   onUserRoleChange?.(userRoleFound);

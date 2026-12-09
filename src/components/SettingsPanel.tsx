@@ -1177,6 +1177,10 @@ export default function SettingsPanel({
     const bizAnd = activeBizId ? ` AND business_id = '${sqlEsc(activeBizId)}'` : '';
     runSql(`DELETE FROM stores WHERE id = '${sqlEsc(storeId)}'${bizAnd}`, `SettingsPanel: Delete store ${storeId}`);
     runSql(`DELETE FROM store_products WHERE store_id = '${sqlEsc(storeId)}'${bizAnd}`, `SettingsPanel: Delete store_products for ${storeId}`);
+    const remaining = getCentralBranches(activeBizId || undefined);
+    if (activeStore === storeId && setActiveStore) {
+      setActiveStore(remaining[0]?.id || '');
+    }
     loadStoresList();
     persistTablesToStorage();
     window.dispatchEvent(new Event('pos_data_updated'));
